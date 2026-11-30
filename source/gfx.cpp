@@ -769,7 +769,7 @@ namespace Gfx
 
 	// ---- vertex submission to the TA (store queues)
 	static float zScale = 1, zAdd = 0;
-	static u32 sentVerts;
+	static u32 sentVerts, sentHeaders;
 
 	// writes one TA vertex to the store queue at addr and sends it. SH-4 has no displacement form of
 	// fmov.s, so field-by-field C stores cost ~3 instructions each; filling it backwards with
@@ -1079,6 +1079,7 @@ namespace Gfx
 			cxt.txr.alpha = true;    // ignore texture alpha
 		}
 		pvr_poly_hdr_t* hdr = (pvr_poly_hdr_t*)pvr_dr_target();
+		sentHeaders++;
 		pvr_poly_compile(hdr, &cxt);
 		pvr_dr_commit(hdr);
 	}
@@ -1090,8 +1091,22 @@ namespace Gfx
 	struct SkinSlot { TVert* tv; float* dg; };
 	static SkinSlot skinSlots[MaxSkinCache];
 
+	// TA vertex buffer (pvr_init): real hardware hangs when a frame's parameter data overflows it
+	// (emulators don't care). A busy scene with four dash trails (each a whole Madeline) needs about
+	// 1.1 MB; 1.75 MB (x2, double buffered) still leaves over 1 MB of VRAM after the level textures. Commands that would cross the budget are dropped: 3D ones 64 KB earlier than
+	// sprites, so the HUD and the letterbox bars at the end of the translucent list always fit.
+	// One TA vertex or header is 32 bytes here, a bit more than the PVR stores; the margin covers
+	// what near-plane clipping adds to the estimate
+	static constexpr u32 TaVertBuf = 1792 * 1024, TaBudget = TaVertBuf - 96 * 1024, TaReserve2D = 64 * 1024;
+	static u32 frameVerts0, frameHeaders0;
+
 	static void runCmd(const Cmd& c)
 	{
+		{
+			const u32 used = (sentVerts - frameVerts0 + sentHeaders - frameHeaders0) * 32;
+			const u32 est = ((c.icount ? c.icount : c.vcount) + 1) * 32;
+			if (used + est > TaBudget - (c.type == CmdSprite ? 0 : TaReserve2D)) { stats.dropped++; return; }
+		}
 		TVert* tv = nullptr;
 		float* dg = nullptr;
 		bool reuse = false;
@@ -1298,7 +1313,7 @@ namespace Gfx
 		vid_set_mode(DM_640x480, PM_RGB565);
 		pvr_init_params_t params = {
 			{ PVR_BINSIZE_16, PVR_BINSIZE_0, PVR_BINSIZE_16, PVR_BINSIZE_0, PVR_BINSIZE_16 },
-			1024 * 1024,   // TA vertex buffer (x2)
+			TaVertBuf,     // TA vertex buffer (x2)
 			0,             // no vertex DMA
 			0,             // no FSAA
 			1,             // translucent list unsorted (draw order like the original)
@@ -1375,6 +1390,8 @@ namespace Gfx
 		u64 tw = NowMicros();
 		pvr_set_bg_color(((clearColor >> 16) & 0xFF) / 255.0f, ((clearColor >> 8) & 0xFF) / 255.0f, (clearColor & 0xFF) / 255.0f);
 		pvr_scene_begin();
+		frameVerts0 = sentVerts;
+		frameHeaders0 = sentHeaders;
 		for (int l = 0; l < NumLists; l++)
 		{
 			pvr_list_begin(pvrList[l]);
@@ -1383,6 +1400,26 @@ namespace Gfx
 				runCmd(c);
 			pvr_list_finish();
 		}
+#if defined(BENCH) || defined(AUTOPLAY)
+		{
+			// TA parameter data per frame and list (vertex buffer overflow hangs real hardware;
+			// emulators neither limit it nor report the TA registers)
+			static u32 lastV, lastH, maxB, frames;
+			const u32 b = (sentVerts - lastV + sentHeaders - lastH) * 32;
+			const u32 lastH0 = lastH;
+			lastV = sentVerts; lastH = sentHeaders;
+			static u32 mx[5];
+			static u32 dropped;
+			dropped += stats.dropped;
+			if (b > maxB) { maxB = b; for (int k = 0; k < 4; k++) mx[k] = stats.sent[k]; mx[4] = sentHeaders - lastH0; }
+			if (++frames % 60 == 0)
+			{
+				logf_("TA mem: max %lu KB per frame (verts L %lu S %lu W %lu P %lu, %lu headers), dropped %lu cmds, VRAM free %lu KB\n", maxB / 1024, mx[0], mx[1], mx[2], mx[3], mx[4], dropped, (u32)(pvr_mem_available() / 1024));
+				dropped = 0;
+				maxB = 0;
+			}
+		}
+#endif
 		pvr_scene_finish();
 		u64 t1 = NowMicros();
 		pvr_stats_t ps;

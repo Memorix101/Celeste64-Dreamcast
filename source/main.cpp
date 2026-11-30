@@ -1229,6 +1229,7 @@ int main(int, char**)
 					wasGet = player.InStrawbGet();
 					logf_("AUTOPLAY: %.1f s, strawberry get %s (collected %d)\n", t, wasGet ? "starts" : "ends", Actors::collectedCount);
 				}
+				if (collected == 0 && t > 7.8f && t < 7.9f) Controls::AutoButtons = CONT_X;   // dash into it
 				if ((collected == 0 && t > 8) || (collected == 1 && t > 35))
 				{
 					for (auto& st : Actors::strawberries)

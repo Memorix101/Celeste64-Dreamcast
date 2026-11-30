@@ -156,6 +156,6 @@ namespace Gfx
 	// waitMs: waiting for the PVR to finish the previous frame; submitMs: transform + TA submission (CPU);
 	// rndMs/taMs: the PVR's own render / TA times of the last finished frame
 	struct Stats { u32 tris, verts, cmds, clipped; float frameMs, waitMs, submitMs, xfMs, rndMs, taMs; size_t vramFree;
-		float xfType[4]; u32 vType[4]; float emType[4]; u32 sent[4]; float skMs[3]; u32 skV[3]; };   // skinned: runs, blended, recolor   // level, skinned, world, sprites
+		float xfType[4]; u32 vType[4]; float emType[4]; u32 sent[4]; float skMs[3]; u32 skV[3]; u32 dropped; };   // skinned: runs, blended, recolor   // level, skinned, world, sprites
 	const Stats& LastStats();
 }

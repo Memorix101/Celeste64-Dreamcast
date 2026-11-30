@@ -17,5 +17,5 @@ sleep 1
 cp celeste64_bench.cdi "$DEECY_DIR/"
 cd "$DEECY_DIR"
 timeout ${1:-50} /init ./Deecy.exe -g celeste64_bench.cdi 2>&1 | sed -u 's/\x1b\[[0-9;]*m//g' |
-	grep --line-buffered -E "BENCH|verts|emit|audio|audio thread|audio diag|skin |model |heap arena|audio|snd_|stream|free RAM|panic|rror" || true
+	grep --line-buffered -E "TA mem|BENCH|verts|emit|audio|audio thread|audio diag|skin |model |heap arena|audio|snd_|stream|free RAM|panic|rror" || true
 kill_deecy
