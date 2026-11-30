@@ -1,5 +1,5 @@
-// Matemáticas básicas para el port. Convención de vector columna (M * v), matrices por filas.
-// Las cadenas de System.Numerics del original (fila: v * A * B) se escriben aquí como B * A.
+// Basic math for the port. Column-vector convention (M * v), row-major matrices.
+// The original's System.Numerics chains (row vectors: v * A * B) are written here as B * A.
 #pragma once
 #include <math.h>
 
@@ -27,7 +27,7 @@ struct Vec2
 	bool operator!=(Vec2 o) const { return !(*this == o); }
 	float LengthSquared() const { return x * x + y * y; }
 	float Length() const { return sqrtf(LengthSquared()); }
-	// Foster: Normalized() de un vector cero devuelve cero
+	// Foster: Normalized() of a zero vector returns zero
 	Vec2 Normalized() const { float l = Length(); return l > 0 ? *this / l : Vec2(); }
 	// Foster Vec2.Angle(): atan2(y, x)
 	float Angle() const { return atan2f(y, x); }
@@ -90,7 +90,7 @@ struct Mat4
 	static Mat4 Translate(Vec3 t) { Mat4 r = Identity(); r.m[0][3] = t.x; r.m[1][3] = t.y; r.m[2][3] = t.z; return r; }
 	static Mat4 Scale(Vec3 s) { Mat4 r = Identity(); r.m[0][0] = s.x; r.m[1][1] = s.y; r.m[2][2] = s.z; return r; }
 	static Mat4 Scale(float s) { return Scale(Vec3(s, s, s)); }
-	// mismas direcciones que Matrix.CreateRotationX/Y/Z
+	// same directions as Matrix.CreateRotationX/Y/Z
 	static Mat4 RotateX(float a) { Mat4 r = Identity(); float c = cosf(a), s = sinf(a); r.m[1][1] = c; r.m[1][2] = -s; r.m[2][1] = s; r.m[2][2] = c; return r; }
 	static Mat4 RotateY(float a) { Mat4 r = Identity(); float c = cosf(a), s = sinf(a); r.m[0][0] = c; r.m[0][2] = s; r.m[2][0] = -s; r.m[2][2] = c; return r; }
 	static Mat4 RotateZ(float a) { Mat4 r = Identity(); float c = cosf(a), s = sinf(a); r.m[0][0] = c; r.m[0][1] = -s; r.m[1][0] = s; r.m[1][1] = c; return r; }
@@ -161,9 +161,9 @@ namespace Calc
 	}
 	inline float Lerp(float a, float b, float t) { return a + (b - a) * t; }
 	inline float Sign(float v) { return v > 0 ? 1.0f : (v < 0 ? -1.0f : 0.0f); }
-	// MathF.Round redondea al par más cercano: rintf con el modo por defecto hace lo mismo
+	// MathF.Round rounds half to even: rintf in the default rounding mode does the same
 	inline float Snap(float v, float interval) { return rintf(v / interval) * interval; }
-	// Foster: ((b - a - PI) % TAU + TAU) % TAU - PI  (el % de C# es fmod)
+	// Foster: ((b - a - PI) % TAU + TAU) % TAU - PI  (C#'s % is fmod)
 	inline float AngleDiff(float a, float b)
 	{
 		return fmodf(fmodf(b - a - PI, TAU) + TAU, TAU) - PI;
@@ -190,7 +190,7 @@ namespace Calc
 	{
 		return floor((time - delta) / interval) < floor(time / interval);
 	}
-	// Utils.Lerp3 del original
+	// Utils.Lerp3 from the original
 	inline float Lerp3(float a, float b, float c, float d, float t)
 	{
 		if (t < 1.0f / 3) return Lerp(a, b, t * 3);

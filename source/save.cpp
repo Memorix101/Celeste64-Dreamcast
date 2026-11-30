@@ -2,13 +2,13 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
-#include <sys/stat.h>
 
 void logf_(const char* fmt, ...);
 
 SaveData Save;
 
-static const char* SavePath = "sdmc:/3ds/celeste64/save.txt";
+// TODO: VMU (.VMS package). Until then the save only lives in RAM.
+static const char* SavePath = "/ram/celeste64_save.txt";
 
 bool SaveData::Load()
 {
@@ -43,16 +43,14 @@ bool SaveData::Load()
 		}
 	}
 	fclose(f);
-	logf_("partida cargada: checkpoint %d, %d fresas, %d muertes\n", record.checkpoint, (int)record.strawberries.size(), record.deaths);
+	logf_("save loaded: checkpoint %d, %d strawberries, %d deaths\n", record.checkpoint, (int)record.strawberries.size(), record.deaths);
 	return true;
 }
 
 bool SaveData::Write() const
 {
-	mkdir("sdmc:/3ds", 0777);
-	mkdir("sdmc:/3ds/celeste64", 0777);
 	FILE* f = fopen(SavePath, "w");
-	if (!f) { logf_("no se pudo guardar la partida\n"); return false; }
+	if (!f) { logf_("could not write the save\n"); return false; }
 	fprintf(f, "zguide=%d\ntimer=%d\nmusic=%d\nsfx=%d\ninvert=%d\nfps30=%d\n", zGuide, speedrunTimer, musicVolume, sfxVolume, invertCamera, fps30);
 	fprintf(f, "level=%s\ncheckpoint=%d\ndeaths=%d\ntime=%.3f\n", record.id.c_str(), record.checkpoint, record.deaths, record.time);
 	for (auto& s : record.strawberries) fprintf(f, "strawb=%s\n", s.c_str());

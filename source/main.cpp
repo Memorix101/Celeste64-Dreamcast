@@ -1,26 +1,12 @@
-// Celeste 64 para 3DS — prueba 5: Madeline jugable, fresas, sombra, piedras flotantes y transición al morir.
+// Celeste 64 for Dreamcast (based on the 3DS port).
 //
-// Controles (como el original con mando):
-//   Circle Pad  mover            D-pad  cámara (girar / acercar)
-//   B / X       saltar           Y / A  dash
-//   L / R       escalar
-//   SELECT      captura a la SD (sdmc:/c64_shot_N.bmp)
-//   START       salir
-//   Pantalla táctil: arriba = cámara libre, abajo = medición
-//
-// Modo automático (emulador): si existe sdmc:/c64_auto.txt, ejecuta sus líneas en orden:
-//   wait N             N cuadros sin tocar nada
-//   hold TECLAS N      mantiene TECLAS N cuadros (A+B+X+Y+L+R, UP/DOWN/LEFT/RIGHT = Circle Pad, DUP.. = D-pad)
-//   shot               captura
-//   log                registra estado, posición y velocidad de Madeline
-//   free x y z yaw pitch / game   cámara libre en esa pose / volver al juego
-//   bench              medición por checkpoints
-//   tp x y z           teletransporta a Madeline (pruebas)
-//   pause              abre el menú de pausa
-// Al terminar escribe "FIN" en sdmc:/c64_log.txt y se cierra.
+// Controls (like the original with a gamepad):
+//   Stick       move             D-pad    camera (turn / zoom)
+//   A / Y       jump             X / B    dash
+//   L / R       climb            START    pause
+//   Trigger + START: show / hide the debug overlay
 
-#include <3ds.h>
-#include <citro3d.h>
+#include <kos.h>
 #include <malloc.h>
 #include <stdarg.h>
 #include <stdio.h>
@@ -45,22 +31,26 @@
 #include "player.h"
 #include "world.h"
 
-#define CLEAR_COLOR 0x444C83FF   // World.Render: target.Clear(0x444c83)
-#define DISPLAY_TRANSFER_FLAGS \
-	(GX_TRANSFER_FLIP_VERT(0) | GX_TRANSFER_OUT_TILED(0) | GX_TRANSFER_RAW_COPY(0) | \
-	 GX_TRANSFER_IN_FORMAT(GX_TRANSFER_FMT_RGBA8) | GX_TRANSFER_OUT_FORMAT(GX_TRANSFER_FMT_RGB8) | \
-	 GX_TRANSFER_SCALING(GX_TRANSFER_SCALE_NO))
+KOS_INIT_FLAGS(INIT_DEFAULT);
+
+#define CLEAR_COLOR 0x444C83   // World.Render: target.Clear(0x444c83)
 
 constexpr float FOV_Y = 45.0f;        // Camera.cs: PI/4 * FOVMultiplier
-constexpr float FOCAL = 60.0f;        // distancia de la pantalla (paralaje cero)
-constexpr float IOD_MAX = 8.0f;       // separación de ojos con el deslizador al máximo
-constexpr int MAX_STEPS = 4;          // pasos lógicos máximos por cuadro
-constexpr float GHOST_DEPTH_BIAS = 0.0002f;
-constexpr float DETAIL_DISTANCE = 800.0f;   // pinchos y props: por ahora igual al plano lejano (sin recorte visible)
+constexpr int MAX_STEPS = 4;          // max logic steps per frame
+constexpr float GHOST_DEPTH_SCALE = 0.999f;   // inactive cassette blocks: pushed back a hair
+// port-specific: the original sees up to the far plane (800). The Dreamcast only draws what is
+// closer than DRAW_DISTANCE and hides the edge with distance fog (PVR fog table, free on the CPU);
+// FOG_END is below DRAW_DISTANCE because the fog uses the view depth, which is shorter than the
+// distance towards the edges of the screen
+constexpr float DRAW_DISTANCE = 400.0f;
+constexpr float FOG_START = 170.0f;
+constexpr float FOG_END = 330.0f;
+constexpr u32 FOG_COLOR = 0xdceaf0;             // the vertical fog color (the horizon of the sky)
+constexpr float DETAIL_DISTANCE = 260.0f;     // spikes and props: tiny beyond this, and fogged
+constexpr float SKY_DEPTH = 0.00015f;         // just in front of the PVR background plane (0.0001)
+constexpr float POST_DEPTH = 1.0f;            // strawberry effect: in front of the whole world (1/w <= 1/20)
 
-// ---------------------------------------------------------------- registro
-static FILE* logFile;
-
+// ---------------------------------------------------------------- logging and time
 void logf_(const char* fmt, ...)
 {
 	char buf[256];
@@ -68,43 +58,74 @@ void logf_(const char* fmt, ...)
 	va_start(ap, fmt);
 	vsnprintf(buf, sizeof(buf), fmt, ap);
 	va_end(ap);
-	fputs(buf, stderr);              // llega a la Mac por 3dslink
-	if (logFile) { fputs(buf, logFile); fflush(logFile); }
+	fputs(buf, stdout);   // emulator console / dcload
 }
 
-// ---------------------------------------------------------------- nivel (.lvl de tools/convert.py)
+u64 NowMicros() { return timer_us_gettime64(); }
+
+#ifdef BENCH
+// per-section times of the frame (ms): BENCH_MARK(-1) starts, BENCH_MARK(k) ends section k
+static float benchSec[5];
+static u64 benchMark;
+#define BENCH_MARK(k) do { u64 t_ = NowMicros(); if ((k) >= 0) benchSec[(k)] = (t_ - benchMark) / 1000.0f; benchMark = t_; } while (0)
+#else
+#define BENCH_MARK(k) do {} while (0)
+#endif
+
+// ---------------------------------------------------------------- level (.lvl from tools/convert.py)
 struct LevelHeader { char magic[4]; u32 version, numTex, numChunks, numParts, numVerts, numIdx; float spawn[3], angle; u32 numCheckpoints; };
 struct LvlCheckpoint { float pos[3], angle; };
 struct Chunk { float min[3], max[3]; u32 vstart, vcount, pstart, pcount, group; };
 struct Part { u32 tex, istart, icount; };
-// en el archivo: normal en bytes con signo; al cargar se cambia por la luz del sol ya calculada
-struct Vertex { float pos[3], uv[2]; union { s8 nrm[4]; u8 light[4]; }; };
+// on disk: normal as signed bytes
+struct FileVertex { float pos[3], uv[2]; s8 nrm[4]; };
+struct PartRange { u32 vfirst, vcount; };
 
 static LevelHeader hdr;
 static char skyName[32];
 static std::vector<CheckpointInfo> checkpoints;
-static C3D_Tex** levelTex;
+static Gfx::Texture** levelTex;
 static Chunk* chunks;
 static Part* parts;
-// memoria lineal: un bloque por trozo (un solo bloque de 9 MB no cabe cuando la memoria está fragmentada)
-static Vertex** chunkVerts;
+static PartRange* partRanges;
+static Gfx::LevelVertex** chunkVerts;
 static u16** chunkIdx;
 
-
-static std::vector<std::array<C3D_Tex*, 6>> skyLayers;   // un cielo o varias capas ("bsides_0..2")
-static Vertex* skyVerts;
-static u16* skyIdx;
+static std::vector<std::array<Gfx::Texture*, 6>> skyLayers;   // one sky or several layers ("bsides_0..2")
+static Gfx::SpriteVertex skyVerts[6][4];   // one quad per face (Gfx::DrawSprites: a, b, d, c)
 
 static char levelMusic[32], levelAmbience[32];
+
+// converts a chunk's vertices: flips v and computes the sun lighting. The colors are computed once
+// here for every chunk (at offset 0); Gfx::DrawLevel decides whether they still hold where it is
+static void convertChunk(const Chunk& ch, const FileVertex* src, Gfx::LevelVertex* dst, Vec3 sun)
+{
+	for (u32 k = 0; k < ch.vcount; k++)
+	{
+		const FileVertex& s = src[k];
+		Gfx::LevelVertex& d = dst[k];
+		d.x = s.pos[0];
+		d.y = s.pos[1];
+		d.z = s.pos[2];
+		d.u = s.uv[0];
+		d.v = 1.0f - s.uv[1];   // the 3DS has the texture origin at the bottom, the PVR at the top
+		// Default.hlsl per vertex, done once: the dot product with the sun
+		float dsun = (s.nrm[0] * sun.x + s.nrm[1] * sun.y + s.nrm[2] * sun.z) / 127.0f;
+		d.light = (s8)Calc::Clamp(rintf(dsun * 127.0f), -127, 127);
+		d.pad[0] = d.pad[1] = d.pad[2] = 0;
+		d.argb = d.oargb = 0;
+	}
+	Gfx::LevelColors(dst, ch.vcount);
+}
 
 static bool loadLevel(const char* name)
 {
 	char path[128];
-	snprintf(path, sizeof(path), "romfs:/levels/%s.lvl", name);
+	snprintf(path, sizeof(path), DATA_ROOT "levels/%s.lvl", name);
 	FILE* f = fopen(path, "rb");
-	if (!f) { logf_("no existe %s\n", path); return false; }
+	if (!f) { logf_("missing %s\n", path); return false; }
 	fread(&hdr, sizeof(hdr), 1, f);
-	if (memcmp(hdr.magic, "C64L", 4) != 0 || hdr.version != 9) { logf_("formato .lvl inválido\n"); fclose(f); return false; }
+	if (memcmp(hdr.magic, "C64L", 4) != 0 || hdr.version != 10) { logf_("invalid .lvl format\n"); fclose(f); return false; }
 	fread(skyName, 32, 1, f);
 	for (u32 i = 0; i < hdr.numCheckpoints; i++)
 	{
@@ -128,53 +149,62 @@ static bool loadLevel(const char* name)
 	fread(chunks, sizeof(Chunk), hdr.numChunks, f);
 	parts = (Part*)malloc(sizeof(Part) * hdr.numParts);
 	fread(parts, sizeof(Part), hdr.numParts, f);
+	partRanges = (PartRange*)calloc(hdr.numParts, sizeof(PartRange));
 	long vertsAt = ftell(f);
-	long idxAt = vertsAt + (long)sizeof(Vertex) * hdr.numVerts;
-	chunkVerts = (Vertex**)calloc(hdr.numChunks, sizeof(Vertex*));
+	long idxAt = vertsAt + (long)sizeof(FileVertex) * hdr.numVerts;
+	chunkVerts = (Gfx::LevelVertex**)calloc(hdr.numChunks, sizeof(Gfx::LevelVertex*));
 	chunkIdx = (u16**)calloc(hdr.numChunks, sizeof(u16*));
-	bool memOk = true;
+	u32 maxV = 1;
+	for (u32 c = 0; c < hdr.numChunks; c++) if (chunks[c].vcount > maxV) maxV = chunks[c].vcount;
+	FileVertex* tmp = (FileVertex*)malloc(sizeof(FileVertex) * maxV);
+	bool memOk = tmp != nullptr;
 	const Vec3 sun = Gfx::WorldSun();
+	size_t levelBytes = 0;
 	for (u32 c = 0; c < hdr.numChunks && memOk; c++)
 	{
 		Chunk& ch = chunks[c];
 		u32 icount = 0;
 		for (u32 p = 0; p < ch.pcount; p++) icount += parts[ch.pstart + p].icount;
-		chunkVerts[c] = (Vertex*)linearAlloc(sizeof(Vertex) * (ch.vcount ? ch.vcount : 1));
-		chunkIdx[c] = (u16*)linearAlloc(sizeof(u16) * (icount ? icount : 1));
+		chunkVerts[c] = (Gfx::LevelVertex*)malloc(sizeof(Gfx::LevelVertex) * (ch.vcount ? ch.vcount : 1));
+		chunkIdx[c] = (u16*)malloc(sizeof(u16) * (icount ? icount : 1));
 		if (!chunkVerts[c] || !chunkIdx[c]) { memOk = false; break; }
-		fseek(f, vertsAt + (long)sizeof(Vertex) * ch.vstart, SEEK_SET);
-		fread(chunkVerts[c], sizeof(Vertex), ch.vcount, f);
-		// Default.hlsl por vértice, hecho una sola vez: brillo del lado contrario al sol, sombra del lado del sol
-		for (u32 k = 0; k < ch.vcount; k++)
-		{
-			Vertex& vx = chunkVerts[c][k];
-			float d = (vx.nrm[0] * sun.x + vx.nrm[1] * sun.y + vx.nrm[2] * sun.z) / 127.0f;
-			vx.light[0] = (u8)(d < 0 ? fminf(-d, 1.0f) * 255.0f + 0.5f : 0);
-			vx.light[1] = 0;
-			vx.light[2] = 0;
-			vx.light[3] = (u8)(d > 0 ? fminf(d, 1.0f) * 255.0f + 0.5f : 0);
-		}
-		// los índices de cada parte quedan seguidos dentro del bloque del trozo
+		levelBytes += sizeof(Gfx::LevelVertex) * ch.vcount + sizeof(u16) * icount;
+		fseek(f, vertsAt + (long)sizeof(FileVertex) * ch.vstart, SEEK_SET);
+		fread(tmp, sizeof(FileVertex), ch.vcount, f);
+		convertChunk(ch, tmp, chunkVerts[c], sun);
+		// each part's indices are stored back to back in the chunk's block, relative to the
+		// first vertex the part uses (each part is transformed on its own)
 		u32 at = 0;
 		for (u32 p = 0; p < ch.pcount; p++)
 		{
 			Part& part = parts[ch.pstart + p];
+			u16* idx = chunkIdx[c] + at;
 			fseek(f, idxAt + 2L * part.istart, SEEK_SET);
-			fread(chunkIdx[c] + at, 2, part.icount, f);
+			fread(idx, 2, part.icount, f);
+			// triangle strips: [vertex count n, n indices] back to back
+			u32 lo = 0xFFFF, hi = 0;
+			for (u32 k = 0; k < part.icount; k += 1 + idx[k])
+				for (u32 j = 1; j <= idx[k]; j++) { u32 v = idx[k + j]; if (v < lo) lo = v; if (v > hi) hi = v; }
+			if (!part.icount) lo = hi = 0;
+			for (u32 k = 0; k < part.icount; k += 1 + idx[k])
+				for (u32 j = 1; j <= idx[k]; j++) idx[k + j] -= (u16)lo;
+			partRanges[ch.pstart + p] = { lo, part.icount ? hi - lo + 1 : 0 };
 			part.istart = at;
 			at += part.icount;
 		}
 	}
+	free(tmp);
 	if (!memOk)
 	{
-		logf_("sin memoria lineal para %s (libre %lu KB)\n", name, linearSpaceFree() / 1024);
+		logf_("out of memory loading %s\n", name);
 		free(names);
 		fclose(f);
 		return false;
 	}
+	logf_("%s geometry: %u KB\n", name, (unsigned)(levelBytes / 1024));
 	fseek(f, idxAt + 2L * hdr.numIdx, SEEK_SET);
 	bool ok = World::LoadCollision(f);
-	// actores: (tipo, posición, ángulo, banderas, sólido al que van pegados, texto)
+	// actors: (type, position, angle, flags, solid they are attached to, text)
 	u32 numActors = 0;
 	fread(&numActors, 4, 1, f);
 	for (u32 i = 0; i < numActors; i++)
@@ -197,7 +227,7 @@ static bool loadLevel(const char* name)
 		{
 			Strawberry st;
 			st.id = (int)Actors::strawberries.size();
-			st.sid = std::string(name) + "/" + std::to_string(st.id);   // "{map}/{contador}"
+			st.sid = std::string(name) + "/" + std::to_string(st.id);   // "{map}/{counter}"
 			st.position = pos;
 			st.hasBubble = (flags & 4) != 0;
 			st.bubbleTo = Vec3(extra[0], extra[1], extra[2]);
@@ -250,7 +280,7 @@ static bool loadLevel(const char* name)
 			Cutscenes::npcs.push_back(n);
 		}
 	}
-	// sólidos dinámicos: (tipo, centro, destino, banderas, grupo)
+	// dynamic solids: (type, center, target, flags, group)
 	u32 numBlocks = 0;
 	fread(&numBlocks, 4, 1, f);
 	for (u32 i = 0; i < numBlocks; i++)
@@ -269,7 +299,7 @@ static bool loadLevel(const char* name)
 	}
 	fclose(f);
 
-	// banderas de checkpoint: una por cada PlayerSpawn con nombre (todas menos "Start")
+	// checkpoint flags: one per named PlayerSpawn (all except "Start")
 	for (size_t i = 1; i < checkpoints.size(); i++)
 	{
 		CheckpointFlag fl;
@@ -277,28 +307,29 @@ static bool loadLevel(const char* name)
 		fl.position = checkpoints[i].position;
 		Actors::flags.push_back(fl);
 	}
-	if (!ok) { logf_("falta la colisión en el nivel\n"); return false; }
+	if (!ok) { logf_("level has no collision data\n"); return false; }
 
-	levelTex = (C3D_Tex**)calloc(hdr.numTex, sizeof(C3D_Tex*));
+	levelTex = (Gfx::Texture**)calloc(hdr.numTex, sizeof(Gfx::Texture*));
 	for (u32 i = 0; i < hdr.numTex; i++)
 		levelTex[i] = Gfx::GetTexture(names[i]);
 	free(names);
 
-	logf_("nivel %s: %lu trozos, %lu partes, %lu vertices, %lu indices, %lu texturas, %lu checkpoints, skybox %s\n",
+	logf_("level %s: %lu chunks, %lu parts, %lu vertices, %lu indices, %lu textures, %lu checkpoints, skybox %s\n",
 		name, hdr.numChunks, hdr.numParts, hdr.numVerts, hdr.numIdx, hdr.numTex, hdr.numCheckpoints, skyName);
 	return true;
 }
 
-// libera el mapa cargado (las texturas y los modelos quedan en caché para el siguiente)
+// frees the loaded map (textures and models stay cached for the next one)
 static void unloadLevel()
 {
 	free(chunks); chunks = nullptr;
 	free(parts); parts = nullptr;
+	free(partRanges); partRanges = nullptr;
 	if (chunkVerts)
 		for (u32 c = 0; c < hdr.numChunks; c++)
 		{
-			if (chunkVerts[c]) linearFree(chunkVerts[c]);
-			if (chunkIdx[c]) linearFree(chunkIdx[c]);
+			free(chunkVerts[c]);
+			free(chunkIdx[c]);
 		}
 	free(chunkVerts); chunkVerts = nullptr;
 	free(chunkIdx); chunkIdx = nullptr;
@@ -314,15 +345,14 @@ static void unloadLevel()
 	memset(&hdr, 0, sizeof(hdr));
 }
 
-// Skybox.cs: cubo de -1..1, cada cara con su textura
+// Skybox.cs: cube from -1..1, one texture per face
 static void initSkybox()
 {
-	static const char* faceNames[6] = { "u", "d", "n", "s", "e", "w" };
 	static const float P[8][3] = {
 		{-1,-1, 1}, { 1,-1, 1}, { 1, 1, 1}, {-1, 1, 1},
 		{-1,-1,-1}, { 1,-1,-1}, { 1, 1,-1}, {-1, 1,-1},
 	};
-	// esquinas de la subtextura (Foster: 0=arriba-izq, 1=arriba-der, 2=abajo-der, 3=abajo-izq), V invertida
+	// subtexture corners (Foster: 0=top-left, 1=top-right, 2=bottom-right, 3=bottom-left), V flipped
 	static const float T[4][2] = { {0, 1}, {1, 1}, {1, 0}, {0, 0} };
 	static const int faceVerts[6][4] = {
 		{0, 1, 2, 3}, {7, 6, 5, 4}, {4, 5, 1, 0}, {6, 7, 3, 2}, {0, 3, 7, 4}, {5, 6, 2, 1},
@@ -330,41 +360,32 @@ static void initSkybox()
 	static const int faceUVs[6][4] = {
 		{3, 2, 1, 0}, {3, 2, 1, 0}, {2, 3, 0, 1}, {2, 3, 0, 1}, {0, 1, 2, 3}, {2, 3, 0, 1},
 	};
-	skyVerts = (Vertex*)linearAlloc(sizeof(Vertex) * 24);
-	skyIdx = (u16*)linearAlloc(sizeof(u16) * 36);
+	static const int tri[4] = { 0, 1, 3, 2 };
 	for (int f = 0; f < 6; f++)
-	{
 		for (int k = 0; k < 4; k++)
 		{
-			Vertex* v = &skyVerts[f * 4 + k];
-			memcpy(v->pos, P[faceVerts[f][k]], sizeof(v->pos));
-			v->uv[0] = T[faceUVs[f][k]][0];
-			v->uv[1] = T[faceUVs[f][k]][1];
-			memset(v->nrm, 0, sizeof(v->nrm));
+			int corner = tri[k];
+			const float* p = P[faceVerts[f][corner]];
+			const float* t = T[faceUVs[f][corner]];
+			skyVerts[f][k] = { p[0], p[1], p[2], t[0], 1.0f - t[1], 0xFFFFFFFF };
 		}
-		u16 b = f * 4;
-		u16 tri[6] = { b, (u16)(b + 1), (u16)(b + 2), b, (u16)(b + 2), (u16)(b + 3) };
-		memcpy(&skyIdx[f * 6], tri, sizeof(tri));
-
-	}
-	(void)faceNames;
 }
 
 static bool texExists(const std::string& key)
 {
-	FILE* f = fopen(("romfs:/tex/" + key + ".t3x").c_str(), "rb");
+	FILE* f = fopen((DATA_ROOT "tex/" + key + ".dt").c_str(), "rb");
 	if (f) fclose(f);
 	return f != nullptr;
 }
 
-// World(): un cielo "skyboxes/<nombre>" o un grupo "skyboxes/<nombre>_0.._n"
+// World(): one sky "skyboxes/<name>" or a group "skyboxes/<name>_0.._n"
 static void loadSkyTextures()
 {
 	static const char* faceNames[6] = { "u", "d", "n", "s", "e", "w" };
 	skyLayers.clear();
 	auto addLayer = [](const std::string& base)
 	{
-		std::array<C3D_Tex*, 6> faces;
+		std::array<Gfx::Texture*, 6> faces;
 		for (int f = 0; f < 6; f++)
 			faces[f] = Gfx::GetTexture((base + "_" + faceNames[f]).c_str(), false);
 		skyLayers.push_back(faces);
@@ -377,45 +398,20 @@ static void loadSkyTextures()
 			addLayer(base + "_" + std::to_string(i));
 }
 
-// ---------------------------------------------------------------- cámara de dibujo
+// ---------------------------------------------------------------- render camera
 struct ViewPose { Vec3 eye, target; float fovY; };
-
-static void viewMatrix(C3D_Mtx* out, const ViewPose& v)
-{
-	Mtx_LookAt(out, FVec3_New(v.eye.x, v.eye.y, v.eye.z), FVec3_New(v.target.x, v.target.y, v.target.z),
-		FVec3_New(0, 0, 1), false);
-}
-
-// cámara libre / de medición: posición + ángulos
-struct FreeCam { Vec3 pos; float yaw, pitch; };
-
-static Vec3 freeForward(const FreeCam& c)
-{
-	return Vec3(sinf(c.yaw) * cosf(c.pitch), cosf(c.yaw) * cosf(c.pitch), sinf(c.pitch));
-}
-
-static void freeLookAt(FreeCam& c, Vec3 target)
-{
-	Vec3 d = target - c.pos;
-	c.yaw = atan2f(d.x, d.y);
-	c.pitch = atan2f(d.z, sqrtf(d.x * d.x + d.y * d.y));
-}
-
-static ViewPose freePose(const FreeCam& c) { return { c.pos, c.pos + freeForward(c), FOV_Y }; }
 
 // ---------------------------------------------------------------- culling
 static float planes[4][4];
 
-static void extractPlanes(const C3D_Mtx* m)
+static void extractPlanes(const Mat4& m)
 {
-	float row[4][4];
-	for (int i = 0; i < 4; i++) { row[i][0] = m->r[i].x; row[i][1] = m->r[i].y; row[i][2] = m->r[i].z; row[i][3] = m->r[i].w; }
 	for (int k = 0; k < 4; k++)
 	{
-		planes[0][k] = row[3][k] + row[0][k];
-		planes[1][k] = row[3][k] - row[0][k];
-		planes[2][k] = row[3][k] + row[1][k];
-		planes[3][k] = row[3][k] - row[1][k];
+		planes[0][k] = m.m[3][k] + m.m[0][k];
+		planes[1][k] = m.m[3][k] - m.m[0][k];
+		planes[2][k] = m.m[3][k] + m.m[1][k];
+		planes[3][k] = m.m[3][k] - m.m[1][k];
 	}
 	for (int p = 0; p < 4; p++)
 	{
@@ -440,9 +436,9 @@ static bool boxVisible(const float* mn, const float* mx, Vec3 eye, float margin,
 	return dx * dx + dy * dy + dz * dz < farPlane * farPlane;
 }
 
-// ---------------------------------------------------------------- dibujo
+// ---------------------------------------------------------------- drawing
 static u16* visible;
-static std::vector<u32> ghostChunks;   // bloques de cassette apagados (30 % de opacidad)
+static std::vector<u32> ghostChunks;   // inactive cassette blocks (30 % opacity)
 static u32 visibleCount;
 static u32 statTris, statCalls;
 
@@ -450,24 +446,21 @@ static ModelData playerData;
 static SkinnedModel* playerModel;
 static Player player;
 
-
 static Vec3 viewEye;
 static bool sphereVisible(Vec3 c, float r)
 {
 	for (int p = 0; p < 4; p++)
-		if (planes[p][0] * c.x + planes[p][1] * c.y + planes[p][2] * c.z + planes[p][3] < -r - IOD_MAX)
+		if (planes[p][0] * c.x + planes[p][1] * c.y + planes[p][2] * c.z + planes[p][3] < -r)
 			return false;
-	float far = Game::Camera.FarPlane + r;
+	float far = DRAW_DISTANCE + r;
 	return (c - viewEye).LengthSquared() < far * far;
 }
 
-static void cullChunks(const ViewPose& v, float iod)
+static void cullChunks(const ViewPose& v)
 {
-	C3D_Mtx proj, view, vp;
-	Mtx_PerspTilt(&proj, C3D_AngleFromDegrees(v.fovY), C3D_AspectRatioTop, Game::Camera.NearPlane, Game::Camera.FarPlane, false);
-	viewMatrix(&view, v);
-	Mtx_Multiply(&vp, &proj, &view);
-	extractPlanes(&vp);
+	Mat4 vp = Gfx::Perspective(v.fovY, Gfx::Aspect, Game::Camera.NearPlane, Game::Camera.FarPlane) *
+		Gfx::LookAt(v.eye, v.target);
+	extractPlanes(vp);
 	viewEye = v.eye;
 	visibleCount = 0;
 	ghostChunks.clear();
@@ -476,10 +469,10 @@ static void cullChunks(const ViewPose& v, float iod)
 		const Chunk& ch = chunks[c];
 		if (ch.group >= 0x10000)
 		{
-			// sólido dinámico: límites locales + posición actual
+			// dynamic solid: local bounds + current position
 			const Block& b = Actors::blocks[ch.group - 0x10000];
 			if (!b.visible) continue;
-			// bloque de cassette apagado: va en la pasada transparente
+			// inactive cassette block: goes into the transparent pass
 			if (b.kind == Block::Cassette && !World::solids[World::actorSolid[b.index]].collidable)
 			{
 				ghostChunks.push_back(c);
@@ -487,122 +480,92 @@ static void cullChunks(const ViewPose& v, float iod)
 			}
 			float mn[3] = { ch.min[0] + b.position.x, ch.min[1] + b.position.y, ch.min[2] + b.position.z };
 			float mx[3] = { ch.max[0] + b.position.x, ch.max[1] + b.position.y, ch.max[2] + b.position.z };
-			if (boxVisible(mn, mx, v.eye, iod + 2.0f, Game::Camera.FarPlane))
+			if (boxVisible(mn, mx, v.eye, 2.0f, DRAW_DISTANCE))
 				visible[visibleCount++] = c;
 			continue;
 		}
 		if (ch.group >= 0x8000 && ch.group <= 0x8006)
 		{
-			// detalle (pinchos, props): a más de DETAIL_DISTANCE mide un par de píxeles; no se dibuja
+			// detail (spikes, props): beyond DETAIL_DISTANCE it is a couple of pixels; skipped
 			float dx = fmaxf(fmaxf(ch.min[0] - v.eye.x, v.eye.x - ch.max[0]), 0);
 			float dy = fmaxf(fmaxf(ch.min[1] - v.eye.y, v.eye.y - ch.max[1]), 0);
 			float dz = fmaxf(fmaxf(ch.min[2] - v.eye.z, v.eye.z - ch.max[2]), 0);
 			if (dx * dx + dy * dy + dz * dz > DETAIL_DISTANCE * DETAIL_DISTANCE) continue;
 		}
-		float margin = iod + 1.0f + ((ch.group > 0 && ch.group < 0x8000) ? 12.0f : 0.0f);
-		if (boxVisible(ch.min, ch.max, v.eye, margin, Game::Camera.FarPlane))
+		float margin = 1.0f + ((ch.group > 0 && ch.group < 0x8000) ? 12.0f : 0.0f);
+		if (boxVisible(ch.min, ch.max, v.eye, margin, DRAW_DISTANCE))
 			visible[visibleCount++] = c;
 	}
 }
 
-static void renderEye(const ViewPose& v, float iod)
+static void drawChunk(u32 c, Vec3 offset, u32 tint = Gfx::WhiteABGR)
 {
-	Mtx_PerspStereoTilt(&Gfx::projection, C3D_AngleFromDegrees(v.fovY), C3D_AspectRatioTop,
-		Game::Camera.NearPlane, Game::Camera.FarPlane, iod, FOCAL, false);
-	viewMatrix(&Gfx::view, v);
-
-	// skybox (World.Render: escala 300, z * 0.5, centrado en la cámara, sin profundidad)
-	Gfx::BindScene();
+	const Chunk& ch = chunks[c];
+	for (u32 p = 0; p < ch.pcount; p++)
 	{
-		Gfx::SetUnlitTexEnv();
-		C3D_DepthTest(false, GPU_ALWAYS, GPU_WRITE_COLOR);
-		C3D_CullFace(GPU_CULL_NONE);
-		C3D_AlphaTest(false, GPU_ALWAYS, 0);
-		C3D_AlphaBlend(GPU_BLEND_ADD, GPU_BLEND_ADD, GPU_SRC_ALPHA, GPU_ONE_MINUS_SRC_ALPHA, GPU_ONE, GPU_ONE_MINUS_SRC_ALPHA);
-		C3D_BufInfo* buf = C3D_GetBufInfo();
-		BufInfo_Init(buf);
-		BufInfo_Add(buf, skyVerts, sizeof(Vertex), 3, 0x210);
-		for (size_t layer = 0; layer < skyLayers.size(); layer++)
-		{
-			// RotZ(i * GeneralTimer * 0.01) * Scale(1, 1, 0.5) * Translate(cámara), con tamaño 300
-			Mat4 m = Mat4::Translate(v.eye) * Mat4::Scale(Vec3(1, 1, 0.5f)) *
-				Mat4::RotateZ(layer * Actors::GeneralTimer * 0.01f) * Mat4::Scale(300.0f);
-			C3D_Mtx model, mv;
-			Gfx::ToC3D(m, &model);
-			Mtx_Multiply(&mv, &Gfx::view, &model);
-			C3D_FVUnifMtx4x4(GPU_VERTEX_SHADER, Gfx::scene.modelView, &mv);
-			for (int f = 0; f < 6; f++)
-			{
-				if (!skyLayers[layer][f]) continue;
-				C3D_TexBind(0, skyLayers[layer][f]);
-				C3D_DrawElements(GPU_TRIANGLES, 6, C3D_UNSIGNED_SHORT, &skyIdx[f * 6]);
-			}
-		}
-		C3D_AlphaBlend(GPU_BLEND_ADD, GPU_BLEND_ADD, GPU_ONE, GPU_ZERO, GPU_ONE, GPU_ZERO);
-		C3D_AlphaTest(true, GPU_GREATER, 0x7F);
+		const Part& part = parts[ch.pstart + p];
+		const Gfx::Texture* tex = levelTex[part.tex];
+		if (!tex || !part.icount) continue;
+		const PartRange& r = partRanges[ch.pstart + p];
+		Gfx::LevelMesh mesh = { chunkVerts[c] + r.vfirst, r.vcount, chunkIdx[c] + part.istart, part.icount,
+			Vec3(ch.min[0], ch.min[1], ch.min[2]), Vec3(ch.max[0], ch.max[1], ch.max[2]), true };
+		Gfx::DrawLevel(tex, mesh, offset, tint);
+		statTris += part.icount / 3;
+		statCalls++;
 	}
+}
 
-	// escenario
-	Gfx::BindLevel();
-	Gfx::SetLevelTransform(Gfx::view, 0);
-	Gfx::SetLitTexEnv();
-	C3D_DepthTest(true, GPU_GREATER, GPU_WRITE_ALL);
-	C3D_CullFace(GPU_CULL_BACK_CCW);
+static void renderWorld(const ViewPose& v)
+{
+	Gfx::SetPerspective(v.fovY, Game::Camera.NearPlane, Game::Camera.FarPlane);
+	Gfx::view = Gfx::LookAt(v.eye, v.target);
 
-	C3D_Tex* bound = nullptr;
-	u32 currentGroup = 0;
+	// skybox (World.Render: scale 300, z * 0.5, centered on the camera, no depth):
+	// at a fixed depth just in front of the background, so anything in the world covers it.
+	// The first layer goes in the opaque list (drawn before the level, cheap on the PVR and
+	// independent of how translucent depth tests are handled); extra layers blend on top
+	Gfx::ResetState();
+	Gfx::SetCull(false);
+	Gfx::SetDepthMap(0, SKY_DEPTH);
+	for (size_t layer = 0; layer < skyLayers.size(); layer++)
+	{
+		Gfx::SetBlend(layer == 0 ? Gfx::Blend::Opaque : Gfx::Blend::Alpha);
+		Gfx::SetDepth(layer == 0 ? Gfx::Depth::Write : Gfx::Depth::Test);
+		// RotZ(i * GeneralTimer * 0.01) * Scale(1, 1, 0.5) * Translate(camera), size 300
+		Mat4 m = Mat4::Translate(v.eye) * Mat4::Scale(Vec3(1, 1, 0.5f)) *
+			Mat4::RotateZ(layer * Actors::GeneralTimer * 0.01f) * Mat4::Scale(300.0f);
+		for (int f = 0; f < 6; f++)
+			if (skyLayers[layer][f])
+				Gfx::DrawSpritesModel(skyLayers[layer][f], skyVerts[f], 4, m);
+	}
+	Gfx::ResetState();
+
+	// level geometry (and everything lit after it) with distance fog
+	Gfx::SetDistanceFog(true, FOG_START, FOG_END, FOG_COLOR);
 	for (u32 i = 0; i < visibleCount; i++)
 	{
-		const Chunk* ch = &chunks[visible[i]];
-		if (ch->group != currentGroup)
-		{
-			currentGroup = ch->group;
-			C3D_Mtx mv = Gfx::view;
-			if (currentGroup >= 0x10000)
-			{
-				// sólido dinámico: su posición más el temblor (Solid.TShake)
-				Vec3 o = Actors::blocks[currentGroup - 0x10000].RenderOffset();
-				Mtx_Translate(&mv, o.x, o.y, o.z, true);
-				Gfx::SetLevelTransform(mv, o.z);
-			}
-			else
-			{
-				// FloatingDecoration: Model.Transform = Translation(0, 0, sin(t) * 12)
-				float z = Actors::FloatingOffset((int)currentGroup);
-				Mtx_Translate(&mv, 0, 0, z, true);
-				Gfx::SetLevelTransform(mv, z);
-			}
-		}
-		C3D_BufInfo* buf = C3D_GetBufInfo();
-		BufInfo_Init(buf);
-		BufInfo_Add(buf, chunkVerts[ch - chunks], sizeof(Vertex), 3, 0x210);
-		for (u32 p = 0; p < ch->pcount; p++)
-		{
-			const Part* part = &parts[ch->pstart + p];
-			C3D_Tex* tex = levelTex[part->tex];
-			if (!tex) continue;
-			if (tex != bound) { C3D_TexBind(0, tex); bound = tex; }
-			C3D_DrawElements(GPU_TRIANGLES, part->icount, C3D_UNSIGNED_SHORT, chunkIdx[ch - chunks] + part->istart);
-			statTris += part->icount / 3;
-			statCalls++;
-		}
+		u32 c = visible[i];
+		const Chunk& ch = chunks[c];
+		Vec3 offset;
+		if (ch.group >= 0x10000)
+			offset = Actors::blocks[ch.group - 0x10000].RenderOffset();   // dynamic solid + shake
+		else if (ch.group > 0)
+			offset = Vec3(0, 0, Actors::FloatingOffset((int)ch.group)); // FloatingDecoration: sin(t) * 12
+		drawChunk(c, offset);
 	}
 
-	// Madeline y fresas (las que se están agarrando van en el efecto de abajo)
+	// Madeline and strawberries (the ones being collected go in the effect below)
 	bool strawbEffect = player.InStrawbGet();
-	// silueta (ModelFlags.Silhouette): las partes tapadas de Madeline, del color de su pelo
+	// silhouette (ModelFlags.Silhouette): Madeline's hidden parts, in her hair color
 	if (playerModel && player.DrawModel && !strawbEffect)
 	{
 		u32 c = player.HairColor();
 		u32 abgr = 0xFF000000 | ((c & 0xFF) << 16) | (c & 0xFF00) | ((c >> 16) & 0xFF);
-		C3D_DepthTest(true, GPU_LESS, GPU_WRITE_COLOR);   // DepthCompare.Greater del original (aquí va al revés)
+		Gfx::SetDepth(Gfx::Depth::Behind);
 		playerModel->DrawTinted(player.ModelMatrix(), abgr, Sprites::White());
 		if (player.DrawHair)
-		{
-			Gfx::BindScene();
 			player.HairModel.Draw();
-		}
-		C3D_DepthTest(true, GPU_GREATER, GPU_WRITE_ALL);
+		Gfx::SetDepth(Gfx::Depth::Write);
 	}
 	if (playerModel && player.DrawModel && !strawbEffect)
 	{
@@ -611,85 +574,58 @@ static void renderEye(const ViewPose& v, float iod)
 		statCalls += playerData.parts.size();
 	}
 	if (player.DrawHair && !strawbEffect)
-	{
-		Gfx::BindScene();
 		player.HairModel.Draw();
-	}
 	Actors::DrawModels(false);
 	Cutscenes::DrawNpcs();
 
-	// sprites 3D: sombras, guía de caída, halos
+	// 3D sprites: shadows, fall guide, halos
 	Sprites::Flush3D();
 
-	// modelos transparentes: estelas del dash y fresas ya guardadas (sin escribir profundidad)
-	C3D_AlphaBlend(GPU_BLEND_ADD, GPU_BLEND_ADD, GPU_ONE, GPU_ONE_MINUS_SRC_ALPHA, GPU_ONE, GPU_ONE_MINUS_SRC_ALPHA);
-	C3D_AlphaTest(false, GPU_ALWAYS, 0);
-	C3D_DepthTest(true, GPU_GREATER, GPU_WRITE_COLOR);
+	// transparent models: dash trails and already collected strawberries (no depth writes)
+	Gfx::SetBlend(Gfx::Blend::Premul);
+	Gfx::SetDepth(Gfx::Depth::Test);
 	Actors::DrawGhosts(Sprites::White());
 	player.DrawTrails(Sprites::White());
 	if (!ghostChunks.empty())
 	{
-		// CassetteBlock.SetOn(false): Color.White * 0.30 (premultiplicado)
-		Gfx::BindLevel();
-		Gfx::SetLitTexEnv(0x4D4D4D4D);
-		// los bloques de cassette de dos colores comparten caras: el apagado va un pelo más atrás
-		// para que no pelee con el encendido (rayas que titilan)
-		C3D_DepthMap(true, -1.0f, -GHOST_DEPTH_BIAS);
+		// CassetteBlock.SetOn(false): Color.White * 0.30 (premultiplied); the two-color blocks share
+		// faces: the inactive one is pushed back a hair so it doesn't z-fight with the active one
+		Gfx::SetDepthMap(GHOST_DEPTH_SCALE, 0);
 		for (u32 c : ghostChunks)
-		{
-			const Chunk* ch = &chunks[c];
-			Vec3 o = Actors::blocks[ch->group - 0x10000].RenderOffset();
-			C3D_Mtx mv = Gfx::view;
-			Mtx_Translate(&mv, o.x, o.y, o.z, true);
-			Gfx::SetLevelTransform(mv, o.z);
-			C3D_BufInfo* buf = C3D_GetBufInfo();
-			BufInfo_Init(buf);
-			BufInfo_Add(buf, chunkVerts[c], sizeof(Vertex), 3, 0x210);
-			for (u32 p = 0; p < ch->pcount; p++)
-			{
-				const Part* part = &parts[ch->pstart + p];
-				if (!levelTex[part->tex]) continue;
-				C3D_TexBind(0, levelTex[part->tex]);
-				C3D_DrawElements(GPU_TRIANGLES, part->icount, C3D_UNSIGNED_SHORT, chunkIdx[c] + part->istart);
-			}
-		}
-		C3D_DepthMap(true, -1.0f, 0.0f);
+			drawChunk(c, Actors::blocks[chunks[c].group - 0x10000].RenderOffset(), 0x4D4D4D4D);
 	}
-	C3D_AlphaBlend(GPU_BLEND_ADD, GPU_BLEND_ADD, GPU_ONE, GPU_ZERO, GPU_ONE, GPU_ZERO);
-	C3D_AlphaTest(true, GPU_GREATER, 0x7F);
-	C3D_DepthTest(true, GPU_GREATER, GPU_WRITE_ALL);
+	Gfx::ResetState();
 
-	// World.Render: efecto al agarrar una fresa
+	// World.Render: strawberry collect effect. The black backdrop and the image go into the
+	// translucent list at a fixed depth between the world and the models, which are "in front of everything"
 	if (strawbEffect)
 	{
-		static C3D_Tex* splash = Gfx::GetTexture("spr_splash", false);
+		static Gfx::Texture* splash = Gfx::GetTexture("spr_splash", false);
 		Sprites::Begin2D();
-		// fondo negro al 90 % que además deja la profundidad en "lejos" (equivale a limpiarla)
-		C3D_DepthTest(true, GPU_ALWAYS, GPU_WRITE_ALL);
-		C3D_DepthMap(true, 0.0f, 0.0f);
+		Gfx::SetDepth(Gfx::Depth::Test);
+		Gfx::SetDepthMap(0, POST_DEPTH * 0.5f);
 		Sprites::Rect2D(0, 0, 400, 240, Color4(0, 0, 0, 1) * 0.90f);
 		Sprites::Flush2D();
-		C3D_DepthMap(true, -1.0f, 0.0f);
-		C3D_DepthTest(false, GPU_ALWAYS, GPU_WRITE_COLOR);
-		// la imagen de 256 px a escala 240/360
+		Gfx::SetDepthMap(0, POST_DEPTH * 0.6f);
+		// the 256 px image at 240/360 scale
 		float sz = 256.0f * 240.0f / 360.0f;
 		Sprites::Image2D(splash, 200 - sz / 2, 120 - sz / 2, sz, sz, Color4());
 		Sprites::End2D();
-		C3D_DepthTest(true, GPU_GREATER, GPU_WRITE_ALL);
-		C3D_CullFace(GPU_CULL_BACK_CCW);
+		Gfx::SetDepthMap(1, POST_DEPTH);
 		if (playerModel)
 			playerModel->Draw(player.ModelMatrix());
-		Gfx::BindScene();
 		player.HairModel.Draw();
 		Actors::DrawModels(true);
+		Gfx::ResetState();
 	}
+	Gfx::SetDistanceFog(false);
 }
 
-// ---------------------------------------------------------------- interfaz 2D (contador de fresas y transición)
-static int returnCheckpoint = 0;     // checkpoint del nivel principal al entrar a un nivel extra
-static GameCamera returnCamera;       // la cámara del nivel principal (el original no lo descarga)
+// ---------------------------------------------------------------- 2D UI (strawberry counter and transition)
+static int returnCheckpoint = 0;     // main level checkpoint when entering an extra level
+static GameCamera returnCamera;       // main level camera (the original does not unload it)
 static bool inEnding = false;        // World.IsInEndingArea
-static double musicTime = 0;         // para los pulsos de la música (bloques de cassette)
+static double musicTime = 0;         // for the music beats (cassette blocks)
 static int lastBeat = -1;
 
 static float strawbCounterEase, strawbCounterCooldown, strawbCounterWiggle;
@@ -697,7 +633,7 @@ static int strawbCounterWas;
 
 static void updateHud(float dt)
 {
-	// World.Update: contador de fresas
+	// World.Update: strawberry counter
 	if (strawbCounterWas != Actors::collectedCount)
 	{
 		strawbCounterCooldown = 4.0f;
@@ -718,11 +654,11 @@ static void updateHud(float dt)
 		strawbCounterEase = Calc::Approach(strawbCounterEase, 0, dt * 6.0f);
 }
 
-// ---------------------------------------------------------------- transiciones (Game.cs + Screenwipes)
+// ---------------------------------------------------------------- transitions (Game.cs + Screenwipes)
 enum Wipe { WipeAngled, WipeSlide, WipeSpotlight };
 struct TransitionState
 {
-	int step = 0;               // 0 nada, 1 hacia negro, 2 en negro, 3 desde negro
+	int step = 0;               // 0 none, 1 to black, 2 black, 3 from black
 	float percent = 0, hold = 0;
 	Wipe to = WipeAngled, from = WipeAngled;
 	std::function<void()> perform;
@@ -776,7 +712,7 @@ static void drawTransition()
 	const bool fromBlack = trans.step == 3;
 	const Wipe wipe = fromBlack ? trans.from : trans.to;
 	const float percent = trans.step == 2 ? 1.0f : trans.percent;
-	const float W = 640, H = 360;            // el original dibuja a 640x360
+	const float W = 640, H = 360;            // the original draws at 640x360
 	const float sx = 400.0f / W, sy = 240.0f / H;
 	const Color4 black(0, 0, 0, 1);
 	if ((percent <= 0 && fromBlack) || (percent >= 1 && !fromBlack))
@@ -816,7 +752,7 @@ static void drawTransition()
 	}
 	else if (wipe == WipeSlide)
 	{
-		// SlideWipe: un rectángulo inclinado que cruza la pantalla
+		// SlideWipe: a slanted rectangle sweeping across the screen
 		const float shift = 64;
 		float rx = fromBlack ? Calc::Lerp(-shift, W, percent) : Calc::Lerp(-W, -shift, percent);
 		float rw = W + shift * 2;
@@ -826,7 +762,7 @@ static void drawTransition()
 	}
 	else
 	{
-		// SpotlightWipe: círculo que se abre en el centro
+		// SpotlightWipe: a circle opening from the center
 		float ease = fromBlack ? percent : 1 - percent;
 		const float openRadius = 96;
 		float radius;
@@ -859,9 +795,9 @@ static Menu pauseMenu, optionsMenu;
 static bool paused = false;
 static bool quitRequested = false;
 
-static void drawIcon(C3D_Tex* icon, const char* label, float x, float y, float size, float scale = 1)
+static void drawIcon(Gfx::Texture* icon, const char* label, float x, float y, float size, float scale = 1)
 {
-	// UI.Icon: ícono con contorno negro y el texto a la derecha
+	// UI.Icon: icon with a black outline and the text to its right
 	float s = size * scale;
 	float ix = x + (size - s) / 2, iy = y + (size - s) / 2;
 	for (int ox = -1; ox <= 1; ox++)
@@ -871,102 +807,33 @@ static void drawIcon(C3D_Tex* icon, const char* label, float x, float y, float s
 	Sprites::Text2D(label, x + size * 0.7f, y + size / 2 - Sprites::LineHeight() / 2, Color4());
 }
 
-// ---------------------------------------------------------------- pantalla de abajo
-// El arte de la postal de Forsaken City con el crédito del port (título) o las estadísticas
-// de la partida (jugando). Con SELECT apretado muestra los datos de prueba.
-static C3D_RenderTarget* targetBottom;
+// ---------------------------------------------------------------- debug overlay
+static bool showDebug = false;  // trigger + START toggles it
 static char debugText[512] = "";
 
-static void drawStat(C3D_Tex* icon, const char* text, float x, float y, float size)
+static void drawDebug()
 {
-	Sprites::Image2D(icon, x, y, size, size, Color4());
-	Sprites::Text2D(text, x + size * 0.85f, y + size / 2 - Sprites::LineHeight() * 0.65f, Color4(), true, -1, 1.3f);
-}
-
-static void drawBottomScreen(bool inGame)
-{
-	static C3D_Tex* art = Gfx::GetTexture("ui_postcard", false);
-	static C3D_Tex* iconStrawb = Gfx::GetTexture("spr_icon_strawberry", false);
-	static C3D_Tex* iconSkull = Gfx::GetTexture("spr_icon_skull", false);
-	static C3D_Tex* iconTimer = Gfx::GetTexture("spr_icon_stopwatch", false);
-	static float artW = 0, artH = 0;
-	if (artW == 0)
-	{
-		FILE* f = fopen("romfs:/tex/ui_postcard.size", "r");
-		int w = 3, h = 2;
-		if (f) { fscanf(f, "%d %d", &w, &h); fclose(f); }
-		artW = (float)w; artH = (float)h;
-	}
-
-	C3D_RenderTargetClear(targetBottom, C3D_CLEAR_ALL, 0x0b090dFF, 0);
-	C3D_FrameDrawOn(targetBottom);
-	Gfx::MarkUnbound();
-	Sprites::Begin2DBottom();
-
-	// la postal cubre toda la pantalla (recortada al centro)
-	float scale = fmaxf(320.0f / artW, 240.0f / artH);
-	float w = artW * scale, h = artH * scale;
-	float u0 = (w - 320) / 2 / w, v0 = (h - 240) / 2 / h;
-	if (art)
-		Sprites::Image2DUV(art, Vec2(0, 0), Vec2(320, 0), Vec2(320, 240), Vec2(0, 240),
-			Vec2(u0, 1 - v0), Vec2(1 - u0, v0), Color4());
-
-	auto centered = [](const char* text, float y, float sc, Color4 color)
-	{
-		Sprites::Text2D(text, 160 - Sprites::TextWidth(text) * sc / 2, y, color, true, -1, sc);
-	};
-
-	if (hidKeysHeld() & KEY_SELECT)
-	{
-		Sprites::Rect2D(0, 0, 320, 240, Color4(0, 0, 0, 1) * 0.8f);
-		Sprites::Text2D(debugText, 8, 8, Color4(), true);
-	}
-	else if (!inGame)
-	{
-		Sprites::Rect2D(0, 182, 320, 58, Color4(0, 0, 0, 1) * 0.55f);
-		centered("3DS port by alexroses47", 190, 1.3f, Color4());
-		centered("Unofficial fan port. Not made or endorsed by the Celeste team.", 216, 0.8f, Color4(0.75f, 0.75f, 0.75f, 1));
-	}
-	else
-	{
-		Sprites::Rect2D(0, 0, 320, 240, Color4(0, 0, 0, 1) * 0.35f);
-		// nombre del mapa arriba
-		char name[48];
-		if (Actors::mapName == "1") snprintf(name, sizeof(name), "Forsaken City");
-		else snprintf(name, sizeof(name), "Cassette %s", Actors::mapName.c_str());
-		Sprites::Rect2D(0, 0, 320, 40, Color4(0, 0, 0, 1) * 0.45f);
-		centered(name, 6, 2.0f, Color4());
-
-		// estadísticas de la partida (como en la postal del original)
-		char buf[32];
-		float size = 30;
-		snprintf(buf, sizeof(buf), "x%02d", (int)Save.record.strawberries.size());
-		drawStat(iconStrawb, buf, 52, 78, size);
-		snprintf(buf, sizeof(buf), "x%03d", Save.record.deaths);
-		drawStat(iconSkull, buf, 182, 78, size);
-		int ms = (int)(Save.record.time * 1000);
-		int hh = ms / 3600000, mm = (ms / 60000) % 60, ss = (ms / 1000) % 60, mil = ms % 1000;
-		if (hh > 0) snprintf(buf, sizeof(buf), "%02d:%02d:%02d:%03d", hh, mm, ss, mil);
-		else snprintf(buf, sizeof(buf), "%02d:%02d:%03d", mm, ss, mil);
-		float tw = size * 0.85f + Sprites::TextWidth(buf) * 1.3f;
-		drawStat(iconTimer, buf, 160 - tw / 2, 128, size);
-
-		Sprites::Rect2D(0, 212, 320, 28, Color4(0, 0, 0, 1) * 0.45f);
-		centered("START: pause", 218, 1.0f, Color4(0.85f, 0.85f, 0.85f, 1));
-	}
-	Sprites::End2D();
+	if (!showDebug) return;
+	u32 b; int jx, jy, lt, rt; bool conn;
+	Controls::RawState(b, jx, jy, lt, rt, conn);
+	char line[112];
+	snprintf(line, sizeof(line), "pad %s  buttons %04lx  stick %d,%d  triggers %d,%d  scene %d", conn ? "yes" : "no",
+		b & 0xFFFF, jx, jy, lt, rt, (int)scene);
+	Sprites::Rect2D(0, 0, 400, 84, Color4(0, 0, 0, 1) * 0.6f);
+	Sprites::Text2D(debugText, 4, 2, Color4(), true, -1, 0.75f);
+	Sprites::Text2D(line, 4, 71, Color4(1, 1, 0.5f, 1), true, -1, 0.75f);
 }
 
 static void drawHud()
 {
-	static C3D_Tex* icon = Gfx::GetTexture("spr_icon_strawberry", false);
-	static C3D_Tex* stopwatch = Gfx::GetTexture("spr_icon_stopwatch", false);
+	static Gfx::Texture* icon = Gfx::GetTexture("spr_icon_strawberry", false);
+	static Gfx::Texture* stopwatch = Gfx::GetTexture("spr_icon_stopwatch", false);
 	Sprites::Begin2D();
 	const float k = 240.0f / 360.0f;
 	float hudY = 8 * k;
 	if (Save.speedrunTimer)
 	{
-		// UI.Timer: mm:ss:mmm (o hh:mm:ss:mmm)
+		// UI.Timer: mm:ss:mmm (or hh:mm:ss:mmm)
 		int ms = (int)(Save.record.time * 1000);
 		int h = ms / 3600000, m = (ms / 60000) % 60, sec = (ms / 1000) % 60, mil = ms % 1000;
 		char t[32];
@@ -977,7 +844,7 @@ static void drawHud()
 	}
 	if (strawbCounterEase > 0 || paused)
 	{
-		// UI.Strawberries en (4, 8) con IconSize 30, todo a escala 240/360
+		// UI.Strawberries at (4, 8) with IconSize 30, all scaled by 240/360
 		float size = 30 * k;
 		float wiggle = 1 + sinf(strawbCounterWiggle * TAU * 2) * strawbCounterWiggle * .3f;
 		float x = 4 * k - 60 * k * (1 - Ease::CubeOut(paused ? 1 : strawbCounterEase));
@@ -999,90 +866,11 @@ static void drawHud()
 		pauseMenu.Render(200, 120);
 	}
 	drawTransition();
+	drawDebug();
 	Sprites::End2D();
 }
 
-// ---------------------------------------------------------------- capturas
-static int shotCounter;
-
-static void saveScreenshot(C3D_RenderTarget* target)
-{
-	const int W = target->frameBuf.height;   // 400 arriba, 320 abajo
-	u8* buf = (u8*)linearAlloc(240 * W * 3);
-	if (!buf) return;
-	C3D_SyncDisplayTransfer((u32*)target->frameBuf.colorBuf, GX_BUFFER_DIM(240, W),
-		(u32*)buf, GX_BUFFER_DIM(240, W), DISPLAY_TRANSFER_FLAGS);
-
-	char path[64];
-	snprintf(path, sizeof(path), "sdmc:/c64_shot_%d.bmp", shotCounter++);
-	FILE* f = fopen(path, "wb");
-	if (f)
-	{
-		u32 dataSize = W * 240 * 3;
-		u8 head[54] = { 'B', 'M' };
-		u32 v;
-		v = 54 + dataSize; memcpy(head + 2, &v, 4);
-		v = 54; memcpy(head + 10, &v, 4);
-		v = 40; memcpy(head + 14, &v, 4);
-		v = W; memcpy(head + 18, &v, 4);
-		v = 240; memcpy(head + 22, &v, 4);
-		u16 s = 1; memcpy(head + 26, &s, 2);
-		s = 24; memcpy(head + 28, &s, 2);
-		memcpy(head + 34, &dataSize, 4);
-		fwrite(head, 54, 1, f);
-		static u8 row[400 * 3];
-		for (int r = 0; r < 240; r++)
-		{
-			for (int x = 0; x < W; x++)
-				memcpy(&row[x * 3], &buf[(x * 240 + r) * 3], 3);
-			fwrite(row, W * 3, 1, f);
-		}
-		fclose(f);
-		logf_("captura %s\n", path);
-	}
-	linearFree(buf);
-}
-
-// ---------------------------------------------------------------- medición
-struct BenchFrame { float ms, cpu, gpu, logic; u32 tris, calls, chunks; };
-struct Bench
-{
-	bool active;
-	u64 startTick, lastTick;
-	u32 frames;
-	float worstMs, cpuSum, gpuSum, logicSum;
-	u64 trisSum, callsSum;
-	BenchFrame worst[3];   // los tres peores cuadros con su desglose
-};
-
-// puntos que recorre la medición: checkpoints + fresas (los niveles extra tienen un solo checkpoint)
-static std::vector<CheckpointInfo> benchPoints;
-static void buildBenchPoints()
-{
-	benchPoints = checkpoints;
-	for (auto& st : Actors::strawberries)
-		benchPoints.push_back({ st.position - Vec3(0, 0, 8), 0 });
-	if (benchPoints.size() < 6 && benchPoints.size() >= 2)
-	{
-		// en mapas chicos: puntos intermedios entre el inicio y la fresa
-		Vec3 a = benchPoints.front().position, b = benchPoints.back().position;
-		for (int i = 1; i <= 4; i++)
-			benchPoints.push_back({ Lerp(a, b, i / 5.0f), 0 });
-	}
-}
-
-constexpr float BENCH_SECS_PER_CP = 2.5f;
-
-static void checkpointCamera(FreeCam& cam, u32 i, float turn)
-{
-	const std::vector<CheckpointInfo>& pts = benchPoints.empty() ? checkpoints : benchPoints;
-	const CheckpointInfo& c = pts[i < pts.size() ? i : 0];
-	float a = c.angle * DEG2RAD - PI / 2 + turn;   // Map.cs: Facing = AngleToVector(angle - 90°)
-	cam.pos = Vec3(c.position.x - cosf(a) * 60.0f, c.position.y - sinf(a) * 60.0f, c.position.z + 35.0f);
-	freeLookAt(cam, c.position + Vec3(0, 0, 8));
-}
-
-// ---------------------------------------------------------------- jugador
+// ---------------------------------------------------------------- player
 static void spawnPlayer(int checkpoint, bool respawned, bool reveal = false, Cassette* resume = nullptr)
 {
 	const CheckpointInfo& c = checkpoints[checkpoint];
@@ -1091,7 +879,7 @@ static void spawnPlayer(int checkpoint, bool respawned, bool reveal = false, Cas
 	player = Player();
 	Actors::player = &player;
 	Actors::currentCheckpoint = checkpoint;
-	// Checkpoint.Added: la bandera del checkpoint actual se corre 8 hacia -Y
+	// Checkpoint.Added: the current checkpoint's flag is moved 8 towards -Y
 	for (auto& fl : Actors::flags)
 	{
 		fl.position = checkpoints[fl.checkpoint].position;
@@ -1102,7 +890,7 @@ static void spawnPlayer(int checkpoint, bool respawned, bool reveal = false, Cas
 	player.Init(playerModel, c.position, Calc::AngleToVector(c.angle * DEG2RAD - PI / 2), respawned, reveal, resume);
 }
 
-// la partida guardada aplicada al mapa cargado
+// applies the saved game to the loaded map
 static void applySave()
 {
 	for (auto& st : Actors::strawberries)
@@ -1115,30 +903,27 @@ static void applySave()
 	for (auto& n : Cutscenes::npcs) n.CheckForDialog();
 }
 
-// descarga el mapa actual y carga otro ("1" o un nivel extra "1-N")
+// unloads the current map and loads another ("1" or an extra level "1-N")
 static bool loadMap(const std::string& name)
 {
 	unloadLevel();
-	logf_("  memoria tras descargar: %lu KB\n", linearSpaceFree() / 1024);
 	if (!loadLevel(name.c_str())) return false;
-	logf_("  memoria tras nivel: %lu KB\n", linearSpaceFree() / 1024);
 	Actors::mapName = name;
 	Actors::submap = name != "1";
 	loadSkyTextures();
-	logf_("  memoria tras cielo: %lu KB\n", linearSpaceFree() / 1024);
 	free(visible);
 	visible = (u16*)malloc(sizeof(u16) * hdr.numChunks);
 	Actors::LoadModels();
 	Cutscenes::InitNpcs();
 	applySave();
 	Actors::AddedAll();
-	logf_("mapa %s cargado, memoria lineal libre: %lu KB\n", name.c_str(), linearSpaceFree() / 1024);
+	logf_("map %s loaded, free RAM: %u KB\n", name.c_str(), (unsigned)(mallinfo().fordblks / 1024));
 	return true;
 }
 
 
 
-// LevelInfo.Enter: entra al nivel con el récord guardado (o borrado si se eligió "Restart")
+// LevelInfo.Enter: enters the level with the saved record (or a cleared one if "Restart" was chosen)
 static void enterWorld(bool restart)
 {
 	if (restart)
@@ -1160,12 +945,12 @@ static void enterWorld(bool restart)
 	scene = SceneId::World;
 }
 
-// paso lógico de 1/60 s (World.Update reducido al jugador)
+// 1/60 s logic step (World.Update reduced to the player)
 
 static void gameStep()
 {
 	Game::Elapsed += Game::Delta;
-	if (!inEnding) Save.record.time += Game::Delta;   // World.Update: el tiempo no corre en la zona final
+	if (!inEnding) Save.record.time += Game::Delta;   // World.Update: the timer stops in the ending area
 	musicTime += Game::Delta;
 	if (paused) return;
 	if (player.Dead)
@@ -1175,13 +960,13 @@ static void gameStep()
 		if (player.RequestRespawn && !inTransition())
 			startTransition(WipeAngled, WipeAngled, 0, []
 			{
-				// Perform: el mundo se recarga con el jugador reapareciendo en el checkpoint
+				// Perform: the world reloads with the player respawning at the checkpoint
 				Actors::ResetForRespawn();
 				spawnPlayer(Actors::currentCheckpoint, true);
 			});
 		return;
 	}
-	// cinemática que congela todo lo demás (desbloqueo de fresa)
+	// cutscene that freezes everything else (strawberry unlock)
 	if (Cutscenes::FreezeGame())
 	{
 		Cutscenes::Update(Game::Delta);
@@ -1201,7 +986,7 @@ static void gameStep()
 	player.LateUpdate();
 	Cutscenes::LateUpdateNpcs();
 
-	// pulsos de la música (FMOD avisaba en cada tiempo): "Cassette Jam" va a 100 por minuto
+	// music beats (FMOD signalled every beat): "Cassette Jam" runs at 100 bpm
 	int beat = (int)(musicTime * 100.0 / 60.0);
 	if (beat != lastBeat)
 	{
@@ -1210,7 +995,7 @@ static void gameStep()
 		Actors::OnBeat(Actors::beatCounter);
 	}
 
-	// zona final: "at_baddy" cambia la música a Inner Goth
+	// ending area: "at_baddy" switches the music to Inner Goth
 	bool nowEnding = !Actors::submap && World::OverlapsVolume(VolumeKind::Ending, player.Position) != nullptr;
 	if (nowEnding != inEnding)
 	{
@@ -1218,7 +1003,7 @@ static void gameStep()
 		Audio::PlayMusic(inEnding ? "mus_lvl1_baddy" : levelMusic);
 	}
 
-	// cambios de mapa que pidió la lógica (cassettes)
+	// map changes requested by the game logic (cassettes)
 	if (player.PendingRequest != Player::Request::None && !inTransition())
 	{
 		Player::Request req = player.PendingRequest;
@@ -1238,7 +1023,7 @@ static void gameStep()
 					spawnPlayer(0, false, true);
 				else
 				{
-					// no cupo en memoria: de vuelta al nivel principal, saliendo del cassette
+					// out of memory: back to the main level, leaving the cassette
 					loadMap("1");
 					Cassette* back = nullptr;
 					for (auto& c : Actors::cassettes)
@@ -1283,94 +1068,9 @@ static void gameStep()
 	}
 }
 
-// ---------------------------------------------------------------- modo automático
-struct AutoStep { char kind; int frames; u32 keys; FreeCam cam; };
-static std::vector<AutoStep> autoSteps;
-static int autoIndex = -1, autoFrames;
-
-static u32 parseKeys(const char* s)
-{
-	static const struct { const char* name; u32 key; } names[] = {
-		{ "A", KEY_A }, { "B", KEY_B }, { "X", KEY_X }, { "Y", KEY_Y }, { "L", KEY_L }, { "R", KEY_R },
-		{ "UP", KEY_CPAD_UP }, { "DOWN", KEY_CPAD_DOWN }, { "LEFT", KEY_CPAD_LEFT }, { "RIGHT", KEY_CPAD_RIGHT },
-		{ "DUP", KEY_DUP }, { "DDOWN", KEY_DDOWN }, { "DLEFT", KEY_DLEFT }, { "DRIGHT", KEY_DRIGHT },
-	};
-	u32 keys = 0;
-	char buf[64];
-	strncpy(buf, s, sizeof(buf) - 1);
-	buf[sizeof(buf) - 1] = 0;
-	for (char* tok = strtok(buf, "+"); tok; tok = strtok(nullptr, "+"))
-		for (auto& n : names)
-			if (!strcmp(tok, n.name)) keys |= n.key;
-	return keys;
-}
-
-static void loadAutoScript()
-{
-	FILE* f = fopen("sdmc:/c64_auto.txt", "r");
-	if (!f) return;
-	char line[128], word[64];
-	while (fgets(line, sizeof(line), f))
-	{
-		AutoStep s = {};
-		int n;
-		if (sscanf(line, "wait %d", &n) == 1) { s.kind = 'w'; s.frames = n; }
-		else if (sscanf(line, "hold %63s %d", word, &n) == 2) { s.kind = 'h'; s.keys = parseKeys(word); s.frames = n; }
-		else if (!strncmp(line, "shotb", 5)) s.kind = 'S';   // pantalla de abajo
-		else if (!strncmp(line, "shot", 4)) s.kind = 's';
-		else if (!strncmp(line, "log", 3)) s.kind = 'l';
-		else if (!strncmp(line, "game", 4)) s.kind = 'g';
-		else if (!strncmp(line, "bench", 5)) s.kind = 'b';
-		else if (!strncmp(line, "nextmap", 7)) s.kind = 'm';
-		else if (sscanf(line, "tp %f %f %f", &s.cam.pos.x, &s.cam.pos.y, &s.cam.pos.z) == 3) s.kind = 't';
-		else if (!strncmp(line, "pause", 5)) s.kind = 'P';
-		else if (sscanf(line, "free %f %f %f %f %f", &s.cam.pos.x, &s.cam.pos.y, &s.cam.pos.z, &s.cam.yaw, &s.cam.pitch) == 5) s.kind = 'f';
-		else continue;
-		autoSteps.push_back(s);
-	}
-	fclose(f);
-	if (!autoSteps.empty()) { autoIndex = 0; logf_("modo automático: %d pasos\n", (int)autoSteps.size()); }
-}
-
-// circle pad simulado a partir de las teclas
-static void injectInput(u32 keys, u32 prevKeys)
-{
-	(void)prevKeys;
-	Controls::Move = Vec2();
-	if (keys & KEY_CPAD_UP) Controls::Move.y -= 1;
-	if (keys & KEY_CPAD_DOWN) Controls::Move.y += 1;
-	if (keys & KEY_CPAD_LEFT) Controls::Move.x -= 1;
-	if (keys & KEY_CPAD_RIGHT) Controls::Move.x += 1;
-	if (Controls::Move.Length() > 1) Controls::Move = Controls::Move.Normalized();
-	Controls::Camera = Vec2();
-	if (keys & KEY_DLEFT) Controls::Camera.x -= 1;
-	if (keys & KEY_DRIGHT) Controls::Camera.x += 1;
-	if (keys & KEY_DUP) Controls::Camera.y -= 1;
-	if (keys & KEY_DDOWN) Controls::Camera.y += 1;
-	auto act = [&](VirtualAction& a, u32 mask)
-	{
-		bool now = (keys & mask) != 0, before = (prevKeys & mask) != 0;
-		a.down = now;
-		if (now && !before) a.tPressed = a.buffer > 0 ? a.buffer : 1.0f / 60.0f;
-	};
-	act(Controls::Jump, KEY_B | KEY_X);
-	act(Controls::Dash, KEY_Y | KEY_A);
-	act(Controls::Climb, Controls::ClimbMask());
-	act(Controls::Confirm, KEY_A);
-	act(Controls::Cancel, KEY_B);
-}
-
-static void logPlayer()
-{
-	Vec3 p = player.Position, v = player.Velocity();
-	logf_("jugador: estado %s, pos (%.1f, %.1f, %.1f), vel (%.1f, %.1f, %.1f), dashes %d, checkpoint %d\n",
-		player.StateName(), p.x, p.y, p.z, v.x, v.y, v.z, player.Dashes(), Actors::currentCheckpoint);
-}
-
-// ---------------------------------------------------------------- main
 static void cycleMap()
 {
-	// cambia de mapa: 1 -> 1-1 -> ... -> 1-10 -> 1 (para medir)
+	// switches maps: 1 -> 1-1 -> ... -> 1-10 -> 1 (for measuring)
 	static const char* maps[] = { "1", "1-1", "1-2", "1-3", "1-4", "1-5", "1-6", "1-7", "1-8", "1-9", "1-10" };
 	int cur = 0;
 	for (int m = 0; m < 11; m++) if (Actors::mapName == maps[m]) cur = m;
@@ -1388,44 +1088,25 @@ static void cycleMap()
 	});
 }
 
-int main()
+
+// ---------------------------------------------------------------- main
+
+int main(int, char**)
 {
-	osSetSpeedupEnable(true);   // New 3DS: 804 MHz y caché L2 (en la Old 3DS no hace nada)
-	gfxInitDefault();
-	gfxSet3D(true);
-	romfsInit();
-
-	if (__3dslink_host.s_addr)
-	{
-		static u32* socBuf;
-		socBuf = (u32*)memalign(0x1000, 0x100000);
-		if (socBuf && socInit(socBuf, 0x100000) == 0)
-			link3dsConnectToHost(false, true);
-	}
-
-	logFile = fopen("sdmc:/c64_log.txt", "w");
-	bool isNew = false;
-	APT_CheckNew3DS(&isNew);
-	logf_("Celeste 64 3DS - prueba 5 (%s)\n", isNew ? "New 3DS" : "Old 3DS");
-
-	C3D_Init(C3D_DEFAULT_CMDBUF_SIZE * 2);
-	C3D_RenderTarget* targetL = C3D_RenderTargetCreate(240, 400, GPU_RB_RGBA8, GPU_RB_DEPTH24_STENCIL8);
-	C3D_RenderTarget* targetR = C3D_RenderTargetCreate(240, 400, GPU_RB_RGBA8, GPU_RB_DEPTH24_STENCIL8);
-	C3D_RenderTargetSetOutput(targetL, GFX_TOP, GFX_LEFT, DISPLAY_TRANSFER_FLAGS);
-	C3D_RenderTargetSetOutput(targetR, GFX_TOP, GFX_RIGHT, DISPLAY_TRANSFER_FLAGS);
-	targetBottom = C3D_RenderTargetCreate(240, 320, GPU_RB_RGBA8, GPU_RB_DEPTH16);
-	C3D_RenderTargetSetOutput(targetBottom, GFX_BOTTOM, GFX_LEFT, DISPLAY_TRANSFER_FLAGS);
+	logf_("Celeste 64 - Dreamcast port\n");
 	Gfx::Init();
 
 	Save.Load();
-	C3D_FrameRate(Save.fps30 ? 30.0f : 60.0f);
 	Sprites::Init();
 	if (!loadMap("1") || !playerData.Load("player"))
 	{
-		logf_("No se pudo cargar el nivel.\n");
-		while (aptMainLoop()) { hidScanInput(); if (hidKeysDown() & KEY_START) break; gspWaitForVBlank(); }
-		C3D_Fini(); romfsExit(); gfxExit();
-		return 0;
+		logf_("Could not load the level.\n");
+		for (;;)
+		{
+			Gfx::BeginFrame(0x400000);
+			Sprites::BeginFrame();
+			Gfx::EndFrame();
+		}
 	}
 	initSkybox();
 	Actors::IsVisible = sphereVisible;
@@ -1433,13 +1114,12 @@ int main()
 	int startCheckpoint = Save.record.checkpoint < (int)checkpoints.size() ? Save.record.checkpoint : 0;
 	spawnPlayer(startCheckpoint, false);
 
-	// World(): menú de pausa
+	// World(): pause menu
 	optionsMenu.Title = "Options";
 	optionsMenu.AddToggle("Z-Guide", [] { Save.zGuide = !Save.zGuide; }, [] { return Save.zGuide; });
 	optionsMenu.AddToggle("Timer", [] { Save.speedrunTimer = !Save.speedrunTimer; }, [] { return Save.speedrunTimer; });
-	// propio del port: 30 cuadros fijos (más parejo que saltar entre 60 y 30)
-	optionsMenu.AddToggle("30 FPS", [] { Save.fps30 = !Save.fps30; C3D_FrameRate(Save.fps30 ? 30.0f : 60.0f); },
-		[] { return Save.fps30; });
+	// port-specific: locked 30 fps (smoother than jumping between 60 and 30)
+	optionsMenu.AddToggle("30 FPS", [] { Save.fps30 = !Save.fps30; }, [] { return Save.fps30; });
 	optionsMenu.AddMultiSelect("Inverted Camera", { "None", "X", "Y", "Both" },
 		[] { return Save.invertCamera; }, [](int i) { Save.invertCamera = i; });
 	optionsMenu.AddSpacer();
@@ -1453,7 +1133,7 @@ int main()
 	pauseMenu.AddSubmenu("Options", &optionsMenu);
 	pauseMenu.AddOption("Save & Quit", []
 	{
-		// vuelve al mapa con la postal ya volteada (Overworld(true))
+		// back to the map with the postcard already flipped (Overworld(true))
 		Save.Write();
 		startTransition(WipeAngled, WipeAngled, 0, []
 		{
@@ -1467,68 +1147,123 @@ int main()
 		});
 	});
 
-	// música y ambiente del mapa (worldspawn: music "mus_lvl1", ambience "mountain")
+	// map music and ambience (worldspawn: music "mus_lvl1", ambience "mountain")
 	Audio::Init();
 	Audio::SetMusicVolume(Save.musicVolume / 10.0f);
 	Audio::SetSfxVolume(Save.sfxVolume / 10.0f);
-	ambience = -1;   // -1 = sin ambiente; 0 = pedir cuando su muestra esté decodificada
+	ambience = -1;   // -1 = no ambience; 0 = request it once its sample is decoded
 	Title::Enter();
-	loadAutoScript();
 
-	enum class Mode { Game, Free, Bench } mode = Mode::Game;
-	FreeCam freeCam;
-	checkpointCamera(freeCam, 0, 0);
-	Bench bench = {};
-	u64 lastTick = svcGetSystemTick();
+	u64 lastTick = NowMicros();
 	double accumulator = 0;
 	u32 fpsFrames = 0;
 	u64 fpsTick = lastTick;
 	float fps = 0, logicMs = 0;
 	int stepsLast = 0;
-	bool wantShot = false, wantShotBottom = false;
-	u32 autoKeys = 0, autoPrevKeys = 0;
-	bool autoDone = false;
 
-	logf_("memoria lineal libre: %lu KB\n", linearSpaceFree() / 1024);
-
-	while (aptMainLoop())
 	{
-		u64 now = svcGetSystemTick();
-		double frameSecs = (now - lastTick) / (double)SYSCLOCK_ARM11;
+		// heap = arena in use; sbrk(0) up to the 16 MB RAM end (minus the stack) is still unclaimed
+		const unsigned unclaimed = (unsigned)((0x8d000000u - 64 * 1024) - (uintptr_t)sbrk(0));
+		logf_("heap arena %u KB (free in it %u KB), sbrk %p, unclaimed above heap %u KB\n",
+			(unsigned)(mallinfo().arena / 1024), (unsigned)(mallinfo().fordblks / 1024), sbrk(0), unclaimed / 1024);
+	}
+	logf_("free RAM: %u KB, free VRAM: %u KB\n", (unsigned)(mallinfo().fordblks / 1024),
+		(unsigned)(Gfx::LastStats().vramFree / 1024));
+
+#ifdef BENCH
+	// benchmark (make BENCH=1): straight into the level, then every checkpoint for BENCH_SECS;
+	// after a settle second the frame stats are averaged and printed to the console
+	constexpr float BENCH_SECS = 3.0f, BENCH_SETTLE = 1.0f;
+	enterWorld(false);
+	spawnPlayer(0, false);
+	{
+		// cost of the building blocks the renderer uses per draw command
+		const u64 t0 = NowMicros();
+		u64 sink = 0;
+		for (int i = 0; i < 1000; i++) sink += NowMicros();
+		const u64 t1 = NowMicros();
+		pvr_poly_cxt_t cxt;
+		pvr_poly_hdr_t hdr;
+		for (int i = 0; i < 1000; i++)
+		{
+			pvr_poly_cxt_txr(&cxt, PVR_LIST_OP_POLY, PVR_TXRFMT_RGB565, 64, 64, nullptr, PVR_FILTER_NEAREST);
+			pvr_poly_compile(&hdr, &cxt);
+		}
+		const u64 t2 = NowMicros();
+		for (int i = 0; i < 1000; i++) Gfx::FrameAlloc(0);
+		logf_("BENCH micro: NowMicros %.2f us, poly header %.2f us (sink %u)\n", (t1 - t0) / 1000.0f, (t2 - t1) / 1000.0f,
+			(unsigned)(sink + hdr.cmd));
+	}
+	int benchCp = 0;
+	u64 benchStart = NowMicros(), benchLast = benchStart;
+	struct BenchAcc { u32 n; double frame, logic, submit, xf, wait, rnd, ta, xft[4]; double tris, vt[4], cmds, em[4], sent[4], sec[5], sk[3], skv[3]; } ba{}, total{};
+#endif
+
+	for (;;)
+	{
+		u64 now = NowMicros();
+		double frameSecs = (now - lastTick) / 1e6;
 		lastTick = now;
 
-		hidScanInput();
-		u32 down = hidKeysDown();
+#ifdef AUTOPLAY
+		{
+			// test build: the normal game, driven by a script. A taps through the title and the map
+			// into the level, then Madeline is put on a strawberry (collected through Actors::Pickups,
+			// like when playing) and later on a second one; the audio thread logs its state meanwhile
+			static u32 frame;
+			static u64 worldSince;
+			static int collected;
+			frame++;
+			Controls::AutoButtons = 0;
+			if (scene != SceneId::World)
+			{
+				if (frame % 90 < 3) Controls::AutoButtons = CONT_A;
+			}
+			else
+			{
+				if (!worldSince) { worldSince = now; logf_("AUTOPLAY: in the level\n"); }
+				const float t = (now - worldSince) / 1e6f;
+				static bool wasGet;
+				if (player.InStrawbGet() != wasGet)
+				{
+					wasGet = player.InStrawbGet();
+					logf_("AUTOPLAY: %.1f s, strawberry get %s (collected %d)\n", t, wasGet ? "starts" : "ends", Actors::collectedCount);
+				}
+				if ((collected == 0 && t > 8) || (collected == 1 && t > 35))
+				{
+					for (auto& st : Actors::strawberries)
+						if (!st.destroyed && !st.collected && !st.collecting && !st.locked)
+						{
+							logf_("AUTOPLAY: %.1f s, onto strawberry %d\n", t, (int)(&st - Actors::strawberries.data()));
+							player.Position = st.position - Vec3::UnitZ() * 3;
+							break;
+						}
+					collected++;
+				}
+			}
+		}
+#endif
+		Controls::Sample();
 
-		// World.Update: START abre / cierra el menú de pausa
+		// trigger + START: debug overlay; START alone: opens / closes the pause menu (World.Update)
+		bool startDown = Controls::StartPressed();
+		if (startDown && Controls::Climb.Down())
+		{
+			showDebug = !showDebug;
+			startDown = false;
+		}
 		bool canPause = scene == SceneId::World && !player.Dead && !player.InStrawbGet() && !inTransition() && !Cutscenes::Active();
-		if ((down & KEY_START) && autoIndex < 0)
+		if (startDown)
 		{
 			if (!paused && canPause) { paused = true; pauseMenu.Index = 0; Audio::Play("ui_pause"); }
 			else if (paused) { pauseMenu.CloseSubMenus(); paused = false; Audio::Play("ui_unpause"); }
 		}
 		if (quitRequested) break;
 
-		float iod = osGet3DSliderState() * IOD_MAX;
-
-		// ---- título y mapa
+		// ---- title and map
 		if (scene != SceneId::World)
 		{
 			float dt = (float)fmin(frameSecs, 0.1);
-			if (autoIndex >= 0)
-			{
-				// el modo automático también sirve aquí
-				AutoStep& st = autoSteps[autoIndex];
-				autoPrevKeys = autoKeys;
-				autoKeys = st.kind == 'h' ? st.keys : 0;
-				injectInput(autoKeys, autoPrevKeys);
-				bool done = st.kind == 's' || st.kind == 'S' || st.kind == 'l' ? true : ++autoFrames >= st.frames;
-				if (st.kind == 's') wantShot = true;
-				if (st.kind == 'S') wantShotBottom = true;
-				if (done) { autoFrames = 0; if (++autoIndex >= (int)autoSteps.size()) { autoDone = true; autoIndex = (int)autoSteps.size() - 1; } }
-			}
-			else
-				Controls::Sample();
 			if (!inTransition())
 			{
 				if (scene == SceneId::Title)
@@ -1536,8 +1271,7 @@ int main()
 					Title::Result r = Title::Update(dt);
 					if (r == Title::ToOverworld)
 						startTransition(WipeAngled, WipeAngled, 0, [] { Overworld::Enter(false); scene = SceneId::Overworld; });
-					else if (r == Title::Exit)
-						break;
+					// Title::Exit: there is nothing to exit to on the console; stay on the title
 				}
 				else
 				{
@@ -1554,118 +1288,31 @@ int main()
 			Controls::Step(dt);
 			Audio::Update();
 
+			Gfx::BeginFrame(scene == SceneId::Title ? 0x000000 : 0x0b090d);
 			Sprites::BeginFrame();
-			C3D_FrameBegin(C3D_FRAME_SYNCDRAW);
-			if (scene == SceneId::Overworld) Overworld::PrepareTextures();
-			u32 clear = scene == SceneId::Title ? 0x000000FF : 0x0b090dFF;
-			for (int eye = 0; eye < (iod > 0 ? 2 : 1); eye++)
-			{
-				C3D_RenderTarget* t = eye == 0 ? targetL : targetR;
-				C3D_RenderTargetClear(t, C3D_CLEAR_ALL, clear, 0);
-				C3D_FrameDrawOn(t);
-				Gfx::MarkUnbound();
-				if (scene == SceneId::Title) Title::Render(eye == 0 ? -iod : iod);
-				else Overworld::Render(eye == 0 ? -iod : iod);
-				Sprites::Begin2D();
-				drawTransition();
-				Sprites::End2D();
-			}
-			drawBottomScreen(false);
-			C3D_FrameEnd(0);
-			if (wantShot) { saveScreenshot(targetL); wantShot = false; }
-		if (wantShotBottom) { saveScreenshot(targetBottom); wantShotBottom = false; }
-			if (autoDone) { logf_("FIN\n"); break; }
+			Hair::BeginFrame();
+			if (scene == SceneId::Title) Title::Render();
+			else Overworld::Render();
+			Sprites::Begin2D();
+			drawTransition();
+			drawDebug();
+			Sprites::End2D();
+			Gfx::EndFrame();
+			if (Save.fps30) vid_waitvbl();
 			continue;
 		}
 
-		// pantalla táctil: arriba = cámara libre, abajo = medición
-		if ((down & KEY_TOUCH) && (hidKeysHeld() & KEY_SELECT))
-		{
-			touchPosition t;
-			hidTouchRead(&t);
-			if (t.py >= 180 && !inTransition())
-			{
-				mode = Mode::Game;
-				cycleMap();
-			}
-			else if (t.py < 90)
-			{
-				mode = mode == Mode::Free ? Mode::Game : Mode::Free;
-				if (mode == Mode::Free)
-				{
-					freeCam.pos = Game::Camera.Position;
-					freeLookAt(freeCam, Game::Camera.LookAt);
-				}
-			}
-			else if (mode != Mode::Bench)
-			{
-				mode = Mode::Bench;
-				bench = {};
-				bench.active = true;
-				bench.startTick = bench.lastTick = now;
-				buildBenchPoints();
-				logf_("medición iniciada en %s (3D %s, %d puntos)\n", Actors::mapName.c_str(), iod > 0 ? "activado" : "desactivado", (int)benchPoints.size());
-			}
-		}
+		// ---- 1/60 s logic steps
+		accumulator += frameSecs;
+		if (accumulator > MAX_STEPS * Game::Delta) accumulator = MAX_STEPS * Game::Delta;
+		int steps = (int)(accumulator / Game::Delta);
+		accumulator -= steps * Game::Delta;
 
-		// ---- modo automático
-		int steps;
-		if (autoIndex >= 0)
-		{
-			AutoStep& s = autoSteps[autoIndex];
-			autoPrevKeys = autoKeys;
-			autoKeys = 0;
-			bool done = false;
-			switch (s.kind)
-			{
-				case 'w': done = ++autoFrames >= s.frames; break;
-				case 'h': autoKeys = s.keys; done = ++autoFrames >= s.frames; break;
-				case 's': wantShot = true; done = true; break;
-				case 'S': wantShotBottom = true; done = true; break;
-				case 'l': logPlayer(); done = true; break;
-				case 't': player.Position = s.cam.pos; done = true; break;
-				case 'P': paused = true; pauseMenu.Index = 0; done = true; break;
-				case 'g': mode = Mode::Game; done = true; break;
-				case 'm': if (!inTransition()) { mode = Mode::Game; cycleMap(); done = true; } break;
-				case 'f': mode = Mode::Free; freeCam = s.cam; done = true; break;
-				case 'b':
-					if (autoFrames++ == 0) { mode = Mode::Bench; bench = {}; bench.active = true; bench.startTick = bench.lastTick = now; buildBenchPoints(); }
-					done = !bench.active;
-					break;
-			}
-			injectInput(autoKeys, autoPrevKeys);
-			if (done)
-			{
-				autoFrames = 0;
-				if (++autoIndex >= (int)autoSteps.size()) { autoDone = true; autoIndex = (int)autoSteps.size() - 1; }
-			}
-			steps = 1;   // determinista: un paso por cuadro
-		}
-		else
-		{
-			Controls::Sample();
-			accumulator += frameSecs;
-			if (accumulator > MAX_STEPS * Game::Delta) accumulator = MAX_STEPS * Game::Delta;
-			steps = (int)(accumulator / Game::Delta);
-			accumulator -= steps * Game::Delta;
-		}
-
-		// ---- lógica
-		u64 logicStart = svcGetSystemTick();
+		u64 logicStart = NowMicros();
 		World::statRayCasts = World::statWallChecks = World::statFacesTested = 0;
-		// en cámara libre el mundo sigue avanzando, pero Madeline no recibe controles
-		if (mode == Mode::Free && autoIndex < 0)
-		{
-			Controls::Move = Controls::Camera = Vec2();
-			Controls::Jump.down = Controls::Dash.down = Controls::Climb.down = false;
-			Controls::Jump.tPressed = Controls::Dash.tPressed = Controls::Climb.tPressed = 0;
-		}
 		if (paused)
 		{
-			if (autoIndex < 0) Controls::Sample();
-			u32 d = autoIndex >= 0 ? (autoKeys & ~autoPrevKeys) : hidKeysDown();
-			pauseMenu.Update((float)frameSecs, d & (KEY_DUP | KEY_CPAD_UP), d & (KEY_DDOWN | KEY_CPAD_DOWN),
-				d & (KEY_DLEFT | KEY_CPAD_LEFT), d & (KEY_DRIGHT | KEY_CPAD_RIGHT));
+			pauseMenu.Update((float)frameSecs, Controls::MenuUp(), Controls::MenuDown(), Controls::MenuLeft(), Controls::MenuRight());
 			if (paused && pauseMenu.IsInMainMenu() && Controls::Cancel.ConsumePress())
 			{
 				paused = false;
@@ -1674,104 +1321,45 @@ int main()
 			Controls::Step((float)frameSecs);
 			steps = 0;
 		}
-		if (true)
-			for (int i = 0; i < steps; i++)
-			{
-				gameStep();
-				transitionUpdate(Game::Delta);
-				updateHud(Game::Delta);
-				Controls::Step(Game::Delta);
-			}
+		for (int i = 0; i < steps; i++)
+		{
+			gameStep();
+			transitionUpdate(Game::Delta);
+			updateHud(Game::Delta);
+			Controls::Step(Game::Delta);
+		}
 		stepsLast = steps;
-		logicMs = (svcGetSystemTick() - logicStart) * 1000.0f / SYSCLOCK_ARM11;
+		logicMs = (NowMicros() - logicStart) / 1000.0f;
 
-		// ---- cámara
-		ViewPose pose;
-		if (mode == Mode::Bench && bench.active)
-		{
-			float secs = (now - bench.startTick) / (float)SYSCLOCK_ARM11;
-			if (bench.frames > 0)
-			{
-				float ms = (now - bench.lastTick) * 1000.0f / SYSCLOCK_ARM11;
-				if (ms > bench.worstMs) bench.worstMs = ms;
-				bench.cpuSum += C3D_GetProcessingTime();
-				bench.gpuSum += C3D_GetDrawingTime();
-				bench.logicSum += logicMs;
-				BenchFrame bf = { ms, C3D_GetProcessingTime(), C3D_GetDrawingTime(), logicMs, statTris, statCalls, visibleCount };
-				for (int w = 0; w < 3; w++)
-					if (bf.ms > bench.worst[w].ms)
-					{
-						for (int k = 2; k > w; k--) bench.worst[k] = bench.worst[k - 1];
-						bench.worst[w] = bf;
-						break;
-					}
-			}
-			bench.lastTick = now;
-			if (secs >= BENCH_SECS_PER_CP * benchPoints.size())
-			{
-				for (auto& w : bench.worst)
-					logf_("  cuadro lento: %.1f ms (CPU %.1f, GPU %.1f, logica %.1f, %lu tri, %lu llamadas, %lu trozos)\n",
-						w.ms, w.cpu, w.gpu, w.logic, w.tris, w.calls, w.chunks);
-				u32 n = bench.frames > 1 ? bench.frames - 1 : 1;
-				u32 fr = bench.frames ? bench.frames : 1;
-				logf_("RESULTADO: %.1f fps promedio, peor cuadro %.1f ms, CPU %.2f ms, GPU %.2f ms, logica %.2f ms, %llu tri/cuadro, %llu llamadas/cuadro, 3D %s\n",
-					bench.frames / secs, bench.worstMs, bench.cpuSum / n, bench.gpuSum / n, bench.logicSum / n,
-					bench.trisSum / fr, bench.callsSum / fr, iod > 0 ? "activado" : "desactivado");
-				bench.active = false;
-				mode = Mode::Game;
-			}
-			else
-			{
-				u32 i = (u32)(secs / BENCH_SECS_PER_CP);
-				float t = (secs - i * BENCH_SECS_PER_CP) / BENCH_SECS_PER_CP;
-				checkpointCamera(freeCam, i, t * TAU);
-			}
-		}
-		if (mode == Mode::Free && autoIndex < 0)
-		{
-			float dt = (float)frameSecs;
-			circlePosition cp;
-			hidCircleRead(&cp);
-			u32 held = hidKeysHeld();
-			float speed = (held & KEY_A) ? 360.0f : 120.0f;
-			float mx = abs(cp.dx) > 15 ? cp.dx / 156.0f : 0;
-			float my = abs(cp.dy) > 15 ? cp.dy / 156.0f : 0;
-			float fx = sinf(freeCam.yaw), fy = cosf(freeCam.yaw);
-			freeCam.pos.x += (fx * my + fy * mx) * speed * dt;
-			freeCam.pos.y += (fy * my - fx * mx) * speed * dt;
-			if (held & KEY_R) freeCam.pos.z += speed * dt;
-			if (held & KEY_L) freeCam.pos.z -= speed * dt;
-			if (held & KEY_DLEFT) freeCam.yaw -= 1.8f * dt;
-			if (held & KEY_DRIGHT) freeCam.yaw += 1.8f * dt;
-			if (held & KEY_DUP) freeCam.pitch += 1.2f * dt;
-			if (held & KEY_DDOWN) freeCam.pitch -= 1.2f * dt;
-			freeCam.pitch = Calc::Clamp(freeCam.pitch, -1.5f, 1.5f);
-		}
-		if (mode == Mode::Game)
-			pose = { Game::Camera.Position, Game::Camera.LookAt, FOV_Y * Game::Camera.FOVMultiplier };
-		else
-			pose = freePose(freeCam);
+		// ---- camera
+		ViewPose pose = { Game::Camera.Position, Game::Camera.LookAt, FOV_Y * Game::Camera.FOVMultiplier };
 
-		// ---- audio: el oyente es la cámara (World.Update: Audio.SetListener(Camera))
+		// ---- audio: the listener is the camera (World.Update: Audio.SetListener(Camera))
+		BENCH_MARK(-1);
 		Audio::SetListener(pose.eye, (pose.target - pose.eye).Normalized());
 		Audio::Update();
 		if (ambience == 0) ambience = Audio::Play("amb_mountain");
 
-		// ---- descarte por frustum (también lo usan los actores)
+		// ---- frustum culling (also used by the actors)
 		statTris = statCalls = 0;
-		cullChunks(pose, iod);
+		BENCH_MARK(0);   // audio
+		cullChunks(pose);
+		BENCH_MARK(1);   // culling
 
-		// ---- sprites 3D del cuadro (los mismos para los dos ojos)
+		Gfx::BeginFrame(CLEAR_COLOR);
 		Sprites::BeginFrame();
+		Hair::BeginFrame();
+
+		// ---- this frame's 3D sprites
 		{
 			Vec3 fwd = (pose.target - pose.eye).Normalized();
 			Vec3 right = Cross(fwd, Vec3::UnitZ()).Normalized();
 			Vec3 camLeft = -right, camUp = Cross(right, fwd);
-			static C3D_Tex* circle = Gfx::GetTexture("spr_circle", false);
-			// sombra puntual de Madeline (ICastPointShadow)
+			static Gfx::Texture* circle = Gfx::GetTexture("spr_circle", false);
+			// Madeline's point shadow (ICastPointShadow)
 			if (player.PointShadowAlpha > 0 && !player.InStrawbGet())
 				AddShadowSprite(player.Position + Vec3::UnitZ(), player.PointShadowAlpha);
-			// guía de caída (Save.ZGuide): un círculo gris cada 5 unidades hasta el suelo
+			// fall guide (Save.ZGuide): a gray circle every 5 units down to the ground
 			if (Save.zGuide && !player.OnGround() && !player.Dead && player.PointShadowAlpha > 0)
 			{
 				float distance = 1000.0f;
@@ -1787,11 +1375,11 @@ int main()
 			Actors::CollectSnow(pose.eye, fwd, camLeft, camUp);
 			if (player.InBubble())
 			{
-				static C3D_Tex* bubble = Gfx::GetTexture("spr_bubble", false);
+				static Gfx::Texture* bubble = Gfx::GetTexture("spr_bubble", false);
 				Sprites::Billboard(bubble, player.Position + Vec3::UnitZ() * 8, 10, Color4(), camLeft, camUp, true);
 			}
 
-			// bolitas al morir / reaparecer (Player.CollectSprites con drawOrbs)
+			// orbs on death / respawn (Player.CollectSprites with drawOrbs)
 			if (player.DrawOrbs() && player.OrbsEase() > 0)
 			{
 				float ease = player.OrbsEase();
@@ -1809,50 +1397,98 @@ int main()
 			}
 		}
 
-		// ---- dibujo
-
-		C3D_FrameBegin(C3D_FRAME_SYNCDRAW);
-		C3D_RenderTargetClear(targetL, C3D_CLEAR_ALL, CLEAR_COLOR, 0);
-		C3D_FrameDrawOn(targetL);
-		renderEye(pose, -iod);
+		// ---- drawing
+		BENCH_MARK(2);   // 3D sprites
+		renderWorld(pose);
+		BENCH_MARK(3);   // recording the world
 		drawHud();
-		if (iod > 0.0f)
+		BENCH_MARK(4);   // HUD
+		Gfx::EndFrame();
+		if (Save.fps30) vid_waitvbl();
+
+#ifdef BENCH
 		{
-			C3D_RenderTargetClear(targetR, C3D_CLEAR_ALL, CLEAR_COLOR, 0);
-			C3D_FrameDrawOn(targetR);
-			renderEye(pose, iod);
-			drawHud();
+			u64 t = NowMicros();
+			const Gfx::Stats& st = Gfx::LastStats();
+			if ((t - benchStart) / 1e6f >= BENCH_SETTLE)
+			{
+				ba.n++;
+				ba.frame += (t - benchLast) / 1000.0; ba.logic += logicMs; ba.submit += st.submitMs; ba.xf += st.xfMs;
+				ba.wait += st.waitMs; ba.rnd += st.rndMs; ba.ta += st.taMs; ba.tris += st.tris;
+				ba.cmds += st.cmds;
+				for (int k = 0; k < 5; k++) ba.sec[k] += benchSec[k];
+				for (int k = 0; k < 3; k++) { ba.sk[k] += st.skMs[k]; ba.skv[k] += st.skV[k]; }
+				for (int k = 0; k < 4; k++) { ba.xft[k] += st.xfType[k]; ba.vt[k] += st.vType[k]; ba.em[k] += st.emType[k]; ba.sent[k] += st.sent[k]; }
+			}
+			benchLast = t;
+			if ((t - benchStart) / 1e6f >= BENCH_SECS)
+			{
+				auto print = [](const char* label, const BenchAcc& a)
+				{
+					double n = a.n ? a.n : 1;
+					logf_("BENCH %s: fps %.1f frame %.2f logic %.2f submit %.2f xf %.2f (L %.2f S %.2f W %.2f P %.2f) wait %.2f rnd %.2f ta %.2f tris %.0f\n",
+						label, 1000.0 / (a.frame / n), a.frame / n, a.logic / n, a.submit / n, a.xf / n, a.xft[0] / n, a.xft[1] / n,
+						a.xft[2] / n, a.xft[3] / n, a.wait / n, a.rnd / n, a.ta / n, a.tris / n);
+					logf_("      verts L %.0f S %.0f W %.0f P %.0f  cmds %.0f\n", a.vt[0] / n, a.vt[1] / n, a.vt[2] / n, a.vt[3] / n, a.cmds / n);
+					logf_("      emit L %.2f S %.2f W %.2f P %.2f  sent L %.0f S %.0f W %.0f P %.0f\n", a.em[0] / n, a.em[1] / n, a.em[2] / n,
+						a.em[3] / n, a.sent[0] / n, a.sent[1] / n, a.sent[2] / n, a.sent[3] / n);
+					logf_("      audio %.2f cull %.2f sprites %.2f world %.2f hud %.2f\n", a.sec[0] / n, a.sec[1] / n, a.sec[2] / n,
+						a.sec[3] / n, a.sec[4] / n);
+					logf_("      skin runs %.2f ms / %.0f v, blended %.2f / %.0f, recolor %.2f / %.0f\n", a.sk[0] / n, a.skv[0] / n,
+						a.sk[1] / n, a.skv[1] / n, a.sk[2] / n, a.skv[2] / n);
+				};
+				char label[16];
+				snprintf(label, sizeof(label), "cp%d", benchCp);
+				print(label, ba);
+				{
+					static u64 lastBusy[3];
+					u64* b = Audio::BusyMicros();
+					const double secs = BENCH_SECS;
+					logf_("      audio thread: requests %.2f%% music %.2f%% long %.2f%% of the time\n",
+						(b[0] - lastBusy[0]) / (secs * 1e4), (b[1] - lastBusy[1]) / (secs * 1e4), (b[2] - lastBusy[2]) / (secs * 1e4));
+					for (int k = 0; k < 3; k++) lastBusy[k] = b[k];
+				}
+				total.n += ba.n; total.frame += ba.frame; total.logic += ba.logic; total.submit += ba.submit; total.xf += ba.xf;
+				total.wait += ba.wait; total.rnd += ba.rnd; total.ta += ba.ta; total.tris += ba.tris; total.cmds += ba.cmds;
+				for (int k = 0; k < 5; k++) total.sec[k] += ba.sec[k];
+				for (int k = 0; k < 3; k++) { total.sk[k] += ba.sk[k]; total.skv[k] += ba.skv[k]; }
+				for (int k = 0; k < 4; k++) { total.xft[k] += ba.xft[k]; total.vt[k] += ba.vt[k]; total.em[k] += ba.em[k]; total.sent[k] += ba.sent[k]; }
+				ba = BenchAcc{};
+				if (++benchCp >= (int)checkpoints.size())
+				{
+					print("TOTAL", total);
+					logf_("BENCH done\n");
+					total = BenchAcc{};
+					benchCp = 0;
+				}
+				Actors::ResetForRespawn();
+				spawnPlayer(benchCp, false);
+				benchStart = benchLast = NowMicros();
+			}
 		}
-		float cmdUse = C3D_GetCmdBufUsage();
-		drawBottomScreen(true);
-		C3D_FrameEnd(0);
+#endif
 
-		if (wantShot) { saveScreenshot(targetL); wantShot = false; }
-		if (wantShotBottom) { saveScreenshot(targetBottom); wantShotBottom = false; }
-		if (autoDone) { logf_("FIN\n"); break; }
-		if (bench.active) { bench.frames++; bench.trisSum += statTris; bench.callsSum += statCalls; }
-
-		// ---- estadísticas en la pantalla de abajo
+		// ---- debug overlay
 		fpsFrames++;
-		if (now - fpsTick >= SYSCLOCK_ARM11 / 2)
+		if (now - fpsTick >= 500000)
 		{
-			fps = fpsFrames * (float)SYSCLOCK_ARM11 / (now - fpsTick);
+			fps = fpsFrames * 1e6f / (now - fpsTick);
 			fpsFrames = 0;
 			fpsTick = now;
-			// datos para la vista de prueba (SELECT en la pantalla de abajo)
+			const Gfx::Stats& st = Gfx::LastStats();
 			snprintf(debugText, sizeof(debugText),
-				"%s 3DS  %s\nFPS %.1f  pasos %d\nCPU %.2f ms  GPU %.2f ms\nLogica %.2f ms  cmdbuf %.0f%%\n"
-				"%lu tri  %lu llamadas\nMapa %s  checkpoint %d\nTactil + SELECT: arriba camara libre,\nmedio medicion, abajo cambiar mapa",
-				isNew ? "New" : "Old", mode == Mode::Game ? "juego" : (mode == Mode::Free ? "camara libre" : "midiendo..."),
-				fps, stepsLast, C3D_GetProcessingTime(), C3D_GetDrawingTime(), logicMs, cmdUse * 100.0f,
-				statTris, statCalls, Actors::mapName.c_str(), Actors::currentCheckpoint);
+				"FPS %.1f  steps %d  logic %.1f  submit %.1f (xf %.1f)  wait %.1f ms\n%lu tris (%lu sent, %lu clipped)  %lu draws\n"
+				"PVR render %.1f  TA %.1f ms  VRAM %u KB  RAM %u KB\nMap %s  checkpoint %d  chunks %lu",
+				fps, stepsLast, logicMs, st.submitMs, st.xfMs, st.waitMs, statTris, st.tris, st.clipped, st.cmds,
+				st.rndMs, st.taMs, (unsigned)(st.vramFree / 1024), (unsigned)(mallinfo().fordblks / 1024),
+				Actors::mapName.c_str(), Actors::currentCheckpoint, visibleCount);
+			size_t n = strlen(debugText);
+			snprintf(debugText + n, sizeof(debugText) - n, "\nxf L %.1f S %.1f W %.1f P %.1f  verts L %lu S %lu W %lu P %lu",
+				st.xfType[0], st.xfType[1], st.xfType[2], st.xfType[3],
+				(unsigned long)st.vType[0], (unsigned long)st.vType[1], (unsigned long)st.vType[2], (unsigned long)st.vType[3]);
 		}
 	}
 
 	Audio::Exit();
-	if (logFile) fclose(logFile);
-	C3D_Fini();
-	romfsExit();
-	gfxExit();
 	return 0;
 }

@@ -1,5 +1,5 @@
-// Traducción de Celeste64/Source/Actors/Player.cs (estados de movimiento).
-// Pendiente: pluma, fresas, burbujas, cassettes, cinemáticas, pelo dinámico, estelas, polvo y sonido.
+// Translation of Celeste64/Source/Actors/Player.cs (movement states).
+// TODO: feather, strawberries, bubbles, cassettes, cutscenes, dynamic hair, trails, dust and sound.
 #pragma once
 #include "math3d.h"
 #include "model.h"
@@ -28,20 +28,20 @@ class Player
 {
 public:
 	enum class State { None = -1, Normal, Dashing, Skidding, Climbing, StrawbGet, FeatherStart, Feather, Cutscene, Respawn, Dead, StrawbReveal, Bubble, Cassette };
-	// lo que la lógica le pide a main (cambios de mapa)
+	// what the game logic requests from main (map changes)
 	enum class Request { None, EnterSubmap, LeaveSubmap, QuitToOverworld };
 
 	Vec3 Position;
-	Vec2 Facing = Vec2(0, -1);       // Actor.facing por defecto: -UnitY
+	Vec2 Facing = Vec2(0, -1);       // Actor.facing default: -UnitY
 	bool Dead = false;
 	Vec3 ModelScale = Vec3::One();
 	SkinnedModel* Model = nullptr;
 	bool DrawModel = true;
-	bool RequestRespawn = false;      // StDeadUpdate pide recargar el mundo
+	bool RequestRespawn = false;      // StDeadUpdate requests a world reload
 	bool DrawHair = true;
 	Hair HairModel;
 
-	// reveal: entrada a un nivel extra (StrawbReveal); resumeCassette: vuelve de uno (sale del cassette)
+	// reveal: entering an extra level (StrawbReveal); resumeCassette: returning from one (exiting the cassette)
 	void Init(SkinnedModel* model, Vec3 position, Vec2 facing, bool respawned, bool reveal = false, ::Cassette* resumeCassette = nullptr);
 	Request PendingRequest = Request::None;
 	std::string RequestMap;
@@ -65,7 +65,7 @@ public:
 	bool DrawOrbs() const { return drawOrbs; }
 	float OrbsEase() const { return drawOrbsEase; }
 	Vec3 WaistPosition() const { return SolidWaistTestPos(); }
-	void DrawTrails(C3D_Tex* white);   // estelas del dash (transparentes)
+	void DrawTrails(Gfx::Texture* white);   // dash trails (transparent)
 	bool InFeatherState() const { return state == State::FeatherStart || state == State::Feather; }
 
 	// IRidePlatforms
@@ -81,7 +81,7 @@ public:
 	void Kill();
 
 private:
-	// ---- constantes
+	// ---- constants
 	static constexpr float Acceleration = 500;
 	static constexpr float PastMaxDeccel = 60;
 	static constexpr float AirAccelMultMin = .5f;
@@ -141,7 +141,7 @@ private:
 	static constexpr u32 CTwoDashes = 0xfa91ff;
 	static constexpr u32 CRefillFlash = 0xffffff;
 
-	// ---- estado
+	// ---- state
 	State state = State::None;
 	Vec3 velocity, previousVelocity, groundNormal, platformVelocity;
 	float tPlatformVelocityStorage = 0, tGroundSnapCooldown = 0;
@@ -187,7 +187,7 @@ private:
 	struct Trail { SkinnedModel* model = nullptr; Hair hair; Mat4 world; float percent = 1; u32 color = 0; };
 	std::vector<Trail> trails;
 	void CreateDashTrail();
-	int sfxWallSlide = 0, sfxFeather = 0, sfxBubble = 0;   // sonidos en bucle (Sound)
+	int sfxWallSlide = 0, sfxFeather = 0, sfxBubble = 0;   // looping sounds (Sound)
 
 	Vec3 SolidWaistTestPos() const { return Position + Vec3::UnitZ() * 3; }
 	Vec3 SolidHeadTestPos() const { return Position + Vec3::UnitZ() * 10; }

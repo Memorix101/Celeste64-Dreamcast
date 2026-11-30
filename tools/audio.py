@@ -1,24 +1,31 @@
 #!/usr/bin/env python3
-"""Extrae el audio de los bancos de FMOD (music.bank, sfx.bank) y lo deja listo para la 3DS.
+"""Extracts the audio from the FMOD banks (music.bank, sfx.bank) and prepares it for the console.
 
-Uso: tools/.venv/bin/python -I tools/audio.py <carpeta Content> <carpeta romfs>
+Usage: python3 -I tools/audio.py <Content folder> <data folder> [--3ds]
 
-  - vgmstream-cli saca cada muestra a WAV,
-  - oggenc la vuelve a comprimir en Ogg Vorbis (la 3DS la decodifica con Tremor),
-  - romfs:/audio/events.txt dice qué muestras suenan con cada evento del juego.
+  - vgmstream-cli dumps each sample to WAV,
+  - Dreamcast (default): ffmpeg re-encodes it as Yamaha ADPCM WAV (.wav), which the AICA plays
+    and decodes by itself: music stereo 32 kHz (streamed), effects and voices mono 22.05 kHz
+    (anything longer than an AICA channel's 65534 samples gets streamed by the game)
+  - --3ds: oggenc re-compresses it to Ogg Vorbis (.ogg; the 3DS decodes it with Tremor)
+  - <data>/audio/events.txt lists which samples play for each game event.
 
-El proyecto de FMOD Studio no es público, así que la relación evento -> muestras se arma aquí
-a partir de los nombres (Source/Audio/Events.cs y los nombres de las muestras del banco).
+The FMOD Studio project is not public, so the event -> samples mapping is built here
+from the names (Source/Audio/Events.cs and the bank's sample names).
 """
 import os
 import re
+import struct
 import subprocess
 import sys
+import wave
 
-VGM = 'vgmstream-cli'
+VGM = os.environ.get('VGMSTREAM', 'vgmstream-cli')
 OGGENC = 'oggenc'
+FFMPEG = 'ffmpeg'
+DC = True        # False with --3ds
 
-# música: nombre del evento -> (muestra del banco, se repite)
+# music: event name -> (bank sample, loops)
 MUSIC = {
     'mus_lvl1': 'Celeste_Fragments_of_the_Mountain_v2',
     'mus_lvl1_bside': 'Celeste_64_-_Cassette_Jam_v1',
@@ -26,7 +33,7 @@ MUSIC = {
     'mus_lvl1_baddy': 'Celeste_64_-_Inner_Goth',
 }
 
-# efectos: constante de Sfx (Events.cs) -> (bucle, volumen, [muestras; se elige una al azar])
+# sound effects: Sfx constant (Events.cs) -> (loop, volume, [samples; one is picked at random])
 EVENTS = {
     'ui_pause': (0, 1.0, ['sfx_pause_v2']),
     'ui_unpause': (0, 1.0, ['sfx_unpause_v2']),
@@ -107,7 +114,7 @@ EVENTS = {
 
 
 def streams(bank):
-    """[(índice, nombre)] de las muestras del banco."""
+    """[(index, name)] of the bank's samples."""
     out = subprocess.run([VGM, '-m', bank], capture_output=True, text=True).stdout
     count = int(re.search(r'stream count: (\d+)', out).group(1))
     result = []
@@ -117,13 +124,58 @@ def streams(bank):
     return result
 
 
-def encode(bank, index, out_ogg, work, rate, quality, downmix=False):
+AICA_MAX_SAMPLES = 65534   # an AICA channel plays at most this many samples (16-bit loop end)
+MIN_FIT_RATE = 11025       # below this, a long effect sounds too dull: it gets streamed instead
+
+
+def encode(bank, index, out_base, work, rate, quality, downmix=False, stereo=False, fit=False):
+    """out_base without extension; returns the file written.
+    fit (Dreamcast, mono): a one-shot effect slightly too long for an AICA channel at `rate` gets a lower
+    rate so that it fits (played from sound RAM instead of being streamed)."""
     wav = os.path.join(work, 'tmp.wav')
     subprocess.run([VGM, '-s', str(index), '-o', wav, bank], check=True, capture_output=True)
-    cmd = [OGGENC, '-Q', '-q', str(quality), '--resample', str(rate), '-o', out_ogg, wav]
+    if DC and fit and not stereo:
+        with wave.open(wav) as w:
+            seconds = w.getnframes() / w.getframerate()
+        if seconds * rate > AICA_MAX_SAMPLES:
+            # ffmpeg pads the ADPCM to whole blocks: leave room for that
+            fitted = int((AICA_MAX_SAMPLES - 4096) / seconds)
+            if fitted >= MIN_FIT_RATE:
+                rate = fitted
+    if DC:
+        out = out_base + '.wav'
+        channels = '2' if stereo else '1'
+        subprocess.run([FFMPEG, '-v', 'error', '-y', '-i', wav, '-ac', channels, '-ar', str(rate),
+                        '-c:a', 'adpcm_yamaha', out], check=True)
+        return out
+    out = out_base + '.ogg'
+    cmd = [OGGENC, '-Q', '-q', str(quality), '--resample', str(rate), '-o', out, wav]
     if downmix:
         cmd.insert(1, '--downmix')
-    subprocess.run(cmd, check=True, stderr=subprocess.DEVNULL)   # avisa al pasar a mono algo que ya es mono
+    subprocess.run(cmd, check=True, stderr=subprocess.DEVNULL)   # warns when downmixing something that is already mono
+    return out
+
+
+def to_stream(wav_path, out_path):
+    """Dreamcast music: the WAV's ADPCM data behind a one-sector header, so that the game can read it
+    from sector boundaries straight into aligned memory (the CD driver's multi-sector DMA path).
+    Header (2048 bytes): 'C64S', rate, channels, data bytes (u32 each), zeros.
+    The data is padded to a multiple of 32 bytes (ADPCM zeros: silence)."""
+    b = open(wav_path, 'rb').read()
+    pos, rate, channels, data = 12, 0, 0, None
+    while pos + 8 <= len(b):
+        cid, size = b[pos:pos + 4], struct.unpack_from('<I', b, pos + 4)[0]
+        if cid == b'fmt ':
+            channels, rate = struct.unpack_from('<HI', b, pos + 10)
+        elif cid == b'data':
+            data = b[pos + 8:pos + 8 + size]
+            break
+        pos += 8 + size + (size & 1)
+    data += b'\0' * (-len(data) % 32)
+    header = struct.pack('<4sIII', b'C64S', rate, channels, len(data)).ljust(2048, b'\0')
+    with open(out_path, 'wb') as f:
+        f.write(header + data)
+    os.remove(wav_path)
 
 
 def safe(name):
@@ -131,7 +183,10 @@ def safe(name):
 
 
 def main():
-    content, romfs = sys.argv[1], sys.argv[2]
+    global DC
+    args = [a for a in sys.argv[1:] if not a.startswith('--')]
+    DC = '--3ds' not in sys.argv
+    content, romfs = args[0], args[1]
     audio = os.path.join(content, 'Audio')
     work = os.path.join(os.path.dirname(os.path.abspath(romfs)), 'build', 'audio')
     os.makedirs(work, exist_ok=True)
@@ -143,7 +198,9 @@ def main():
     music_bank = os.path.join(audio, 'music.bank')
     by_name = {n: i for i, n in streams(music_bank)}
     for event, sample in MUSIC.items():
-        encode(music_bank, by_name[sample], os.path.join(out_music, event + '.ogg'), work, 32000, 3)
+        out = encode(music_bank, by_name[sample], os.path.join(out_music, event), work, 32000, 3, stereo=True)
+        if DC:
+            to_stream(out, os.path.join(out_music, event + '.adp'))
 
     sfx_bank = os.path.join(audio, 'sfx.bank')
     sfx = streams(sfx_bank)
@@ -151,14 +208,23 @@ def main():
     for i, n in sfx:
         by_name.setdefault(n, i)
     needed = {s for _, _, samples in EVENTS.values() for s in samples}
-    # voces de los diálogos (Language.Line.Voice -> event:/sfx/ui/dialog/<voz>): sus muestras se llaman igual
+    # dialog voices (Language.Line.Voice -> event:/sfx/ui/dialog/<voice>): their samples have the same names
     voices = [n for n in by_name if re.match(r'(granny|theo|baddy)\d_\d+_|vo_sign_', n)]
     needed |= set(voices)
     missing = sorted(s for s in needed if s not in by_name)
+    in_sound_ram = 0
+    # effects that play once (not loops, not voices): may be resampled to fit an AICA channel
+    one_shots = {smp for loop, _, samples in EVENTS.values() if not loop for smp in samples}
     for name in sorted(needed - set(missing)):
-        # el ambiente largo va en estéreo; lo demás a mono para ahorrar memoria y CPU
+        # long ambience stays stereo; everything else goes mono to save memory and CPU
         stereo = name in ('env_amb_01_main',)
-        encode(sfx_bank, by_name[name], os.path.join(out_sfx, safe(name) + '.ogg'), work, 22050, 2, downmix=not stereo)
+        out = encode(sfx_bank, by_name[name], os.path.join(out_sfx, safe(name)), work, 22050, 2,
+                     downmix=not stereo, stereo=stereo, fit=name in one_shots)
+        if DC and not stereo and name not in voices:
+            # what the game loads into the AICA's 2 MB (ADPCM: 2 samples per byte)
+            data = os.path.getsize(out) - 60
+            if data * 2 <= 65534:
+                in_sound_ram += data
 
     with open(os.path.join(romfs, 'audio', 'events.txt'), 'w') as f:
         for event, (loop, volume, samples) in EVENTS.items():
@@ -167,9 +233,11 @@ def main():
                 f.write(f'{event}|{loop}|{volume}|{",".join(ok)}\n')
 
     size = sum(os.path.getsize(os.path.join(d, x)) for d, _, fs in os.walk(os.path.join(romfs, 'audio')) for x in fs)
-    print(f'audio: {len(MUSIC)} pistas, {len(needed) - len(missing)} efectos/voces, {size / 1024 / 1024:.1f} MB')
+    print(f'audio: {len(MUSIC)} tracks, {len(needed) - len(missing)} sfx/voices, {size / 1024 / 1024:.1f} MB')
+    if DC:
+        print(f'  effects in sound RAM: {in_sound_ram / 1024:.0f} KB (of ~1.6 MB free on the AICA)')
     if missing:
-        print('  sin muestra:', ', '.join(missing))
+        print('  no sample:', ', '.join(missing))
 
 
 if __name__ == '__main__':

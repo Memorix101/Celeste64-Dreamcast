@@ -1,4 +1,4 @@
-// Menu.cs: menú vertical con submenús, interruptores, selectores y deslizadores.
+// Menu.cs: vertical menu with submenus, toggles, selectors and sliders.
 #pragma once
 #include <functional>
 #include <memory>
@@ -38,9 +38,9 @@ public:
 
 	bool IsInMainMenu() const { return submenus.empty(); }
 	void CloseSubMenus() { submenus.clear(); }
-	// lee Controls (Confirm/Cancel) y las direcciones de menú (D-pad / Circle Pad)
+	// reads Controls (Confirm/Cancel) and the menu directions (D-pad / Circle Pad)
 	void Update(float dt, bool up, bool down, bool left, bool right);
-	// centrado en (x, y) de la pantalla de arriba
+	// centered on (x, y) of the top screen
 	void Render(float x, float y);
 
 private:

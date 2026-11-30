@@ -1,6 +1,6 @@
-// Colisión del mundo: sólidos con caras poligonales (Solid.cs) y las consultas de World.cs.
+// World collision: solids with polygonal faces (Solid.cs) and the World.cs queries.
 #pragma once
-#include <3ds.h>
+#include "platform.h"
 #include <stdio.h>
 #include <vector>
 #include "math3d.h"
@@ -14,12 +14,12 @@ struct CollisionFace
 
 struct CollisionSolid
 {
-	Vec3 min, max;          // límites locales (sumar offset para el mundo)
-	u32 fstart, fcount;     // caras con vértices locales
-	int actor = -1;         // -1 escenario fijo; si no, índice del sólido dinámico (Block)
+	Vec3 min, max;          // local bounds (add offset for world space)
+	u32 fstart, fcount;     // faces with local vertices
+	int actor = -1;         // -1 static level geometry; otherwise, index of the dynamic solid (Block)
 	bool collidable = true;
 	bool transparent = false;
-	Vec3 offset;            // posición del actor (0 para el escenario)
+	Vec3 offset;            // actor position (0 for level geometry)
 };
 
 struct RayHit
@@ -42,8 +42,8 @@ struct Volume
 {
 	VolumeKind kind;
 	Vec3 min, max;
-	int attach = -1;     // sólido dinámico al que va pegado (Attacher)
-	Vec3 extra;          // pinchos: dirección; cámara fija: punto; empuje: (radio, altura, 0) con min = max = posición
+	int attach = -1;     // dynamic solid it is attached to (Attacher)
+	Vec3 extra;          // spikes: direction; fixed camera: point; pushout: (radius, height, 0) with min = max = position
 	Vec3 Center() const { return (min + max) * 0.5f; }
 	bool Contains(Vec3 p, Vec3 shift = Vec3()) const
 	{
@@ -60,26 +60,26 @@ namespace World
 	extern std::vector<Vec3> verts;
 	extern std::vector<CollisionFace> faces;
 	extern std::vector<Volume> volumes;
-	// por sólido dinámico: índice de su CollisionSolid, desplazamiento desde el inicio y si sigue vivo
+	// per dynamic solid: index of its CollisionSolid, offset from its start, and whether it is still alive
 	extern std::vector<int> actorSolid;
 	extern std::vector<Vec3> actorDisplacement;
 	extern std::vector<bool> actorAlive;
 	Vec3 VolumeShift(const Volume& v);
 
-	// lee la sección de colisión del .lvl (el archivo ya está posicionado ahí)
+	// reads the collision section of the .lvl (the file is already positioned there)
 	bool LoadCollision(FILE* f);
 
 	bool SolidRayCast(Vec3 point, Vec3 direction, float distance, RayHit& hit,
 		bool ignoreBackfaces = true, bool ignoreTransparent = false);
 
-	// hasta 8 resultados, como StackList8<WallHit>
+	// up to 8 results, like StackList8<WallHit>
 	int SolidWallCheck(Vec3 point, float radius, WallHit out[8]);
 	bool SolidWallCheckNearest(Vec3 point, float radius, WallHit& hit);
 	bool SolidWallCheckClosestToNormal(Vec3 point, float radius, Vec3 normal, WallHit& hit);
 
-	// primer volumen del tipo que contiene el punto (o nullptr)
+	// first volume of the given type that contains the point (or nullptr)
 	const Volume* OverlapsVolume(VolumeKind kind, Vec3 point, bool (*predicate)(const Volume&, void*) = nullptr, void* user = nullptr);
 
-	// estadísticas para medir el costo de las consultas
+	// stats for measuring query cost
 	extern u32 statRayCasts, statWallChecks, statFacesTested;
 }

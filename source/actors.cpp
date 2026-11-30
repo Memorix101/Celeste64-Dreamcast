@@ -5,6 +5,7 @@
 #include "player.h"
 #include "world.h"
 #include <stdlib.h>
+#include <malloc.h>
 #include <string.h>
 
 void logf_(const char* fmt, ...);
@@ -28,15 +29,22 @@ namespace Actors
 		dust.push_back({ position, velocity, rand() % 5, color, 0, Rng(0.5f, 1.0f) });
 	}
 
-	// Snow.cs: copos en celdas de 100 alrededor de la cámara, con el mismo patrón en cada celda
+	// Snow.cs: flakes in 100-unit cells around the camera, with the same pattern in every cell
 	void CollectSnow(Vec3 camPos, Vec3 camForward, Vec3 camLeft, Vec3 camUp)
 	{
 		if (snowAmount <= 0) return;
-		static C3D_Tex* circle = Gfx::GetTexture("spr_circle", false);
+		static Gfx::Texture* circle = Gfx::GetTexture("spr_circle", false);
 		const float area = 100;
 		const float time = GeneralTimer;
-		int budget = 500;   // límite de copos por cuadro para la Old 3DS
-		auto mod = [](float x, float m) { return fmodf(fmodf(x, m) + m, m); };
+		int budget = 500;   // per-frame flake limit for the Old 3DS
+		// positive modulo without fmodf (a libm call; this runs 3x per flake)
+		auto mod = [](float x, float m)
+		{
+			const float q = x * (1.0f / m);
+			int qi = (int)q;
+			if ((float)qi > q) qi--;
+			return x - (float)qi * m;
+		};
 		float ax = floorf((camPos.x - 300) / area) * area, bx = ceilf((camPos.x + 300) / area) * area;
 		float ay = floorf((camPos.y - 300) / area) * area, by = ceilf((camPos.y + 300) / area) * area;
 		float az = floorf((camPos.z - 200) / area) * area, bz = ceilf(camPos.z / area) * area;
@@ -55,19 +63,34 @@ namespace Actors
 			float alpha = dist2d * distZ;
 			if (alpha < 0.1f || !IsVisible(center, area * 0.87f)) continue;
 			int count = (int)(Calc::Lerp(0, 50, dist2d) * snowAmount);
-			u32 seed = 12345;
-			auto rnd = [&seed]() { seed = seed * 1664525u + 1013904223u; return (seed >> 8) / 16777216.0f; };
-			Color4 color = Color4() * alpha;
-			for (int i = 0; i < count && budget > 0; i++, budget--)
+			if (count > budget) count = budget;
+			budget -= count;
+			// every cell restarts the random sequence at the same seed: the flakes' offsets and speeds
+			// are the same in every cell, so they are generated once
+			struct Flake { float ox, sx, oy, sy, oz, sz; };
+			static Flake flakes[50];
+			static bool flakesReady;
+			if (!flakesReady)
 			{
-				float ox = rnd() * area, sx = 5 + rnd() * 20;
-				float oy = rnd() * area, sy = 5 + rnd() * 20;
-				float oz = rnd() * area, sz = 5 + rnd() * 20;
-				Vec3 p(x + mod(ox + sx * time * snowDirection.x, area),
-				       y + mod(oy + sy * time * snowDirection.y, area),
-				       z + mod(oz + sz * time * snowDirection.z, area));
-				Sprites::Billboard(circle, p, 0.50f, color, camLeft, camUp);
+				u32 seed = 12345;
+				auto rnd = [&seed]() { seed = seed * 1664525u + 1013904223u; return (seed >> 8) / 16777216.0f; };
+				for (Flake& f : flakes)
+				{
+					f.ox = rnd() * area; f.sx = 5 + rnd() * 20;
+					f.oy = rnd() * area; f.sy = 5 + rnd() * 20;
+					f.oz = rnd() * area; f.sz = 5 + rnd() * 20;
+				}
+				flakesReady = true;
 			}
+			const float tx = time * snowDirection.x, ty = time * snowDirection.y, tz = time * snowDirection.z;
+			Vec3* pos = (Vec3*)Gfx::FrameAlloc(sizeof(Vec3) * count);
+			if (!pos) continue;
+			for (int i = 0; i < count; i++)
+			{
+				const Flake& f = flakes[i];
+				pos[i] = Vec3(x + mod(f.ox + f.sx * tx, area), y + mod(f.oy + f.sy * ty, area), z + mod(f.oz + f.sz * tz, area));
+			}
+			Sprites::Billboards(circle, pos, count, 0.50f, Color4() * alpha, camLeft, camUp);
 		}
 	}
 	ModelData strawberryData, springData, refillData, refillDoubleData, featherData, flagOnData, flagOffData;
@@ -87,7 +110,7 @@ namespace Actors
 
 	void OnBeat(int index)
 	{
-		// CassetteBlock.AudioCallbackEvent: alterna cada dos pulsos
+		// CassetteBlock.AudioCallbackEvent: toggles every two beats
 		if (index % 2 != 0) return;
 		for (auto& b : blocks)
 			if (b.kind == Block::Cassette && b.alive)
@@ -199,7 +222,7 @@ namespace Actors
 		}
 	}
 
-	// grupo de bloques que desbloquea una fresa (IUnlockStrawberry con el mismo GroupName)
+	// group of blocks that unlocks a strawberry (IUnlockStrawberry with the same GroupName)
 	static bool unlockConditions(const Strawberry& s, bool& anyCondition)
 	{
 		anyCondition = false;
@@ -235,7 +258,7 @@ namespace Actors
 
 	void ResetForRespawn()
 	{
-		// el original recarga el mundo: todo vuelve a su estado inicial salvo lo guardado
+		// the original reloads the world: everything returns to its initial state except what was saved
 		for (auto& b : blocks)
 		{
 			Block fresh;
@@ -266,7 +289,7 @@ namespace Actors
 		AddedAll();
 	}
 
-	// ---------------------------------------------------------------- actualización
+	// ---------------------------------------------------------------- update
 	void UpdateSolids(float dt)
 	{
 		for (auto& b : blocks)
@@ -276,13 +299,13 @@ namespace Actors
 
 	void Update(float dt)
 	{
-		// fresas
+		// strawberries
 		for (auto& s : strawberries)
 		{
 			if (s.destroyed) continue;
 			if (s.locked)
 			{
-				// Strawberry.Update: revisa las condiciones cada 0.1 s
+				// Strawberry.Update: checks the conditions every 0.1 s
 				bool any;
 				if (Calc::OnInterval(GeneralTimer, dt, 0.1) && unlockConditions(s, any) && any)
 				{
@@ -291,7 +314,7 @@ namespace Actors
 				}
 				continue;
 			}
-			// UnlockRoutine: rebote de escala durante 0.8 s
+			// UnlockRoutine: scale bounce over 0.8 s
 			if (s.unlockTimer >= 0)
 			{
 				s.unlockTimer += dt / .8f;
@@ -307,7 +330,7 @@ namespace Actors
 			}
 		}
 
-		// resortes (pegados a un bloque: se mueven con él)
+		// springs (attached to a block: they move with it)
 		for (auto& s : springs)
 		{
 			s.position = s.base + (s.attach >= 0 ? World::actorDisplacement[s.attach] : Vec3());
@@ -315,7 +338,7 @@ namespace Actors
 			if (s.tCooldown > 0) s.tCooldown -= dt;
 		}
 
-		// cristales
+		// crystals
 		for (auto& r : refills)
 		{
 			if (r.tCooldown > 0)
@@ -330,7 +353,7 @@ namespace Actors
 			r.particles.Update(dt);
 		}
 
-		// plumas
+		// feathers
 		for (auto& f : feathers)
 		{
 			if (f.tCooldown > 0)
@@ -352,7 +375,7 @@ namespace Actors
 			Calc::ApproachRef(c.tWiggle, 0, dt / 0.7f);
 		}
 
-		// banderas
+		// flags
 		for (auto& f : flags)
 			if (f.checkpoint == currentCheckpoint)
 			{
@@ -360,7 +383,7 @@ namespace Actors
 				if (f.modelOn) f.modelOn->Update(dt);
 			}
 
-		// polvo (Dust.cs)
+		// dust (Dust.cs)
 		for (size_t i = 0; i < dust.size();)
 		{
 			Dust& d = dust[i];
@@ -373,7 +396,7 @@ namespace Actors
 			else i++;
 		}
 
-		// escombros (Debris.cs)
+		// debris (Debris.cs)
 		for (size_t i = 0; i < debris.size();)
 		{
 			Debris& d = debris[i];
@@ -452,11 +475,11 @@ namespace Actors
 			}
 	}
 
-	// ---------------------------------------------------------------- dibujo
+	// ---------------------------------------------------------------- drawing
 	void CollectSprites(Vec3 camPos, Vec3 camLeft, Vec3 camUp)
 	{
-		static C3D_Tex* gradient = Gfx::GetTexture("spr_gradient", false);
-		static C3D_Tex* ring = Gfx::GetTexture("spr_ring", false);
+		static Gfx::Texture* gradient = Gfx::GetTexture("spr_gradient", false);
+		static Gfx::Texture* ring = Gfx::GetTexture("spr_ring", false);
 		const Color4 halo = Color4::FromRGB(0xeed14f);
 
 		for (auto& s : strawberries)
@@ -479,7 +502,7 @@ namespace Actors
 			if (r.pointShadowAlpha > 0) AddShadowSprite(r.position + Vec3::UnitZ(), r.pointShadowAlpha);
 			if (r.tCollect > 0)
 			{
-				// Sprite.CreateFlat: anillos horizontales que se expanden
+				// Sprite.CreateFlat: expanding horizontal rings
 				float size = (1.0f - Ease::CubeIn(r.tCollect)) * 50;
 				float a = r.tCollect;
 				Vec3 at = r.position - Vec3::UnitZ() * 3;
@@ -546,7 +569,7 @@ namespace Actors
 		for (auto& d : debris)
 			Sprites::Billboard(Gfx::GetTexture(d.image, false), d.position, 2, Color4(), camLeft, camUp);
 
-		static C3D_Tex* dustTex[5] = {
+		static Gfx::Texture* dustTex[5] = {
 			Gfx::GetTexture("spr_dust_0", false), Gfx::GetTexture("spr_dust_1", false), Gfx::GetTexture("spr_dust_2", false),
 			Gfx::GetTexture("spr_dust_3", false), Gfx::GetTexture("spr_dust_4", false) };
 		for (auto& d : dust)
@@ -564,7 +587,7 @@ namespace Actors
 		}
 		if (onlyCollecting) return;
 
-		// BaseTranslation (RotX 90°) va al final de cada cadena
+		// BaseTranslation (RotX 90°) goes at the end of each chain
 		const Mat4 base = Mat4::RotateX(PI / 2);
 		for (auto& s : springs)
 			if (s.model && IsVisible(s.position, 20))
@@ -581,7 +604,7 @@ namespace Actors
 		for (auto& c : coins)
 			if (c.model && !c.collected && IsVisible(c.position, 10))
 			{
-				// Coin: color 0x5fcde4 sobre su textura, escala 6, gira y flota
+				// Coin: color 0x5fcde4 over its texture, scale 6, spins and floats
 				float t = GeneralTimer;
 				c.model->MaterialColors.assign(c.model->MaterialColors.size(), 0x5fcde4);
 				c.model->Draw(Mat4::Translate(c.position) * Mat4::RotateZ(t * 3.0f) *
@@ -626,7 +649,7 @@ void ParticleSystem::Update(float dt)
 void ParticleSystem::CollectSprites(Vec3 source, Vec3 camPos, Vec3 camLeft, Vec3 camUp)
 {
 	if ((camPos - source).LengthSquared() > 400 * 400) return;   // MaximumDistance
-	C3D_Tex* tex = Gfx::GetTexture(theme.sprite, false);
+	Gfx::Texture* tex = Gfx::GetTexture(theme.sprite, false);
 	for (auto& p : particles)
 		if (p.life > 0)
 			Sprites::Billboard(tex, p.position, theme.size * p.life / theme.life, Color4(), camLeft, camUp);
@@ -679,7 +702,7 @@ Mat4 Feather::ModelTransform() const
 	return Mat4::RotateZ(t * 3.0f) * Mat4::Translate(Vec3::UnitZ() * (sinf(t * 2.0f) * 2)) * Mat4::Scale(2.0f);
 }
 
-// ---------------------------------------------------------------- Block (Solid.cs y derivados)
+// ---------------------------------------------------------------- Block (Solid.cs and derived classes)
 Vec3 Block::LocalMin() const { return World::solids[World::actorSolid[index]].min; }
 Vec3 Block::LocalMax() const { return World::solids[World::actorSolid[index]].max; }
 
@@ -701,11 +724,11 @@ void Block::Added()
 	// CassetteBlock(startOn)
 	if (kind == Cassette)
 		World::solids[World::actorSolid[index]].collidable = (flags & 16) != 0;
-	// Solid.Transparent: la cámara no lo considera (BreakBlock de vidrio, IntroCar)
+	// Solid.Transparent: ignored by the camera (glass BreakBlock, IntroCar)
 	World::solids[World::actorSolid[index]].transparent = Transparent();
 	if (kind == Falling)
 	{
-		// EndPosition: rayo de 200 hacia abajo desde el centro, si no toca otro FallingBlock
+		// EndPosition: 200-unit ray down from the center, unless it hits another FallingBlock
 		RayHit hit;
 		CollisionSolid& self = World::solids[World::actorSolid[index]];
 		self.collidable = false;
@@ -752,7 +775,7 @@ void Block::Destroy()
 
 void Block::Shatter(Vec3 direction)
 {
-	// BreakBlock.Break: escombros según el volumen
+	// BreakBlock.Break: debris based on volume
 	Vec3 size = LocalMax() - LocalMin();
 	int amount = (int)((size.x * size.y * size.z) / 200);
 	static const char* glass[] = { "spr_shard_0", "spr_shard_1", "spr_shard_2" };
@@ -890,11 +913,11 @@ void Block::Update(float dt)
 			if (p) velocity -= p->Velocity() * .8f;
 			hasRider = false;
 		}
-		// fricción
+		// friction
 		const float friction = 200, threshold = 1;
 		if (velocity.LengthSquared() > threshold * threshold)
 			velocity = Calc::Approach(velocity, velocity.Normalized() * threshold, friction * dt);
-		// resorte hacia el origen
+		// spring back toward the origin
 		Vec3 diff = position - origin;
 		Vec3 n = diff.Normalized();
 		float vel = Dot(velocity, n);
@@ -966,7 +989,7 @@ void Block::Update(float dt)
 
 	case Gate:
 	{
-		// GateBlock: se abre cuando no quedan monedas (el nivel 1 no tiene)
+		// GateBlock: opens when no coins are left (level 1 has none)
 		const float Acceleration = 400, MaxSpeed = 200;
 		if (!opened && !Actors::AnyCoinRemaining()) { opened = true; tShake = .2f; timer = .2f; rstate = 1; Audio::Play("sfx_touch_switch_gate_open_move", position); }
 		else if (rstate == 1)
@@ -985,7 +1008,7 @@ void Block::Update(float dt)
 
 	case IntroCar:
 	{
-		// IntroCar.Update: se hunde 1.5 con alguien encima, a 20 u/s
+		// IntroCar.Update: sinks 1.5 with someone on top, at 20 u/s
 		bool riding = HasPlayerRider();
 		if (!hasRider && riding) { hasRider = true; Audio::Play("sfx_car_down", position); }
 		else if (hasRider && !riding) { hasRider = false; Audio::Play("sfx_car_up", position); }
@@ -1012,9 +1035,9 @@ void Block::Update(float dt)
 	}
 }
 
-// ---------------------------------------------------------------- sombra puntual
-// fresas ya guardadas: blancas translúcidas (Strawberry.Update cuando IsCollected)
-void Actors::DrawGhosts(C3D_Tex* white)
+// ---------------------------------------------------------------- blob shadow
+// already-saved strawberries: translucent white (Strawberry.Update when IsCollected)
+void Actors::DrawGhosts(Gfx::Texture* white)
 {
 	const u32 c = 0x99ddf4;
 	const float a = 0.70f;
@@ -1030,7 +1053,7 @@ void Actors::DrawGhosts(C3D_Tex* white)
 	for (auto& c : coins)
 		if (c.collected && c.model && IsVisible(c.position, 10))
 		{
-			// collectedColor 0xf141df * 0.5 (premultiplicado)
+			// collectedColor 0xf141df * 0.5 (premultiplied)
 			float t = GeneralTimer;
 			c.model->DrawTinted(Mat4::Translate(c.position) * Mat4::RotateZ(t * 3.0f) *
 				Mat4::Translate(Vec3::UnitZ() * (sinf(t * 2.0f) * 2)) * Mat4::Scale(6.0f) * base, 0x806F2078, white);
@@ -1039,7 +1062,7 @@ void Actors::DrawGhosts(C3D_Tex* white)
 
 void AddShadowSprite(Vec3 position, float strength)
 {
-	static C3D_Tex* circle = Gfx::GetTexture("spr_circle", false);
+	static Gfx::Texture* circle = Gfx::GetTexture("spr_circle", false);
 	RayHit hit;
 	if (!World::SolidRayCast(position, -Vec3::UnitZ(), 1000, hit))
 		return;
@@ -1053,7 +1076,7 @@ void AddShadowSprite(Vec3 position, float strength)
 
 // ---------------------------------------------------------------- Hair.cs
 static std::vector<Vec3> sphereVerts;
-static std::vector<u16> sphereIdx;
+static std::vector<u16> sphereIdx;   // triangle strips [n, n indices]... (Gfx::DrawLitWorld)
 
 static void createSphere(int sliceCount, int stackCount)
 {
@@ -1071,45 +1094,61 @@ static void createSphere(int sliceCount, int stackCount)
 	}
 	u16 v1 = (u16)sphereVerts.size();
 	sphereVerts.push_back(Vec3(0, 0, -1));
+	// drawn without culling, so the strips' alternating winding doesn't matter.
+	// The caps: one 3-vertex strip per triangle (a fan doesn't chain into a strip)
 	for (int i = 0; i < sliceCount; ++i)
 	{
 		u16 i0 = i + 1, i1 = (i + 1) % sliceCount + 1;
-		sphereIdx.insert(sphereIdx.end(), { 0, i1, i0 });
+		sphereIdx.insert(sphereIdx.end(), { 3, 0, i1, i0 });
 		i0 = i + sliceCount * (stackCount - 2) + 1;
 		i1 = (i + 1) % sliceCount + sliceCount * (stackCount - 2) + 1;
-		sphereIdx.insert(sphereIdx.end(), { v1, i0, i1 });
+		sphereIdx.insert(sphereIdx.end(), { 3, v1, i0, i1 });
 	}
+	// each band between two rings: a single strip around it
 	for (int j = 0; j < stackCount - 2; j++)
 	{
 		int j0 = j * sliceCount + 1, j1 = (j + 1) * sliceCount + 1;
-		for (int i = 0; i < sliceCount; i++)
-		{
-			u16 a = j0 + i, b = j0 + (i + 1) % sliceCount, c = j1 + (i + 1) % sliceCount, d = j1 + i;
-			sphereIdx.insert(sphereIdx.end(), { a, b, c, a, c, d });
-		}
+		sphereIdx.push_back((u16)(2 * (sliceCount + 1)));
+		for (int i = 0; i <= sliceCount; i++)
+			sphereIdx.insert(sphereIdx.end(), { (u16)(j0 + i % sliceCount), (u16)(j1 + i % sliceCount) });
 	}
 }
 
-struct HairVertex { float pos[3], uv[2]; s8 nrm[4]; };
-static HairVertex* hairPool[2];
+static Gfx::WorldVertex* hairPool;
 static u16* hairIdx;
-static int hairPoolIndex;
+static u32 hairPoolUsed;
 static constexpr int MaxHairNodes = 18;
+static constexpr u32 HairPoolVerts = 4096;   // hair for Madeline, NPCs and trails in one frame
 
 void Hair::Init()
 {
 	if (sphereVerts.empty())
 	{
 		createSphere(6, 6);
-		for (auto& p : hairPool)
-			p = (HairVertex*)linearAlloc(sizeof(HairVertex) * sphereVerts.size() * MaxHairNodes);
-		hairIdx = (u16*)linearAlloc(sizeof(u16) * sphereIdx.size() * MaxHairNodes);
+		hairPool = (Gfx::WorldVertex*)memalign(32, sizeof(Gfx::WorldVertex) * HairPoolVerts * 2);
+		hairIdx = (u16*)malloc(sizeof(u16) * sphereIdx.size() * MaxHairNodes);
+		// the strips of every node back to back: counts stay, indices move to the node's vertices
 		for (int n = 0; n < MaxHairNodes; n++)
-			for (size_t k = 0; k < sphereIdx.size(); k++)
-				hairIdx[n * sphereIdx.size() + k] = (u16)(sphereIdx[k] + n * sphereVerts.size());
-		GSPGPU_FlushDataCache(hairIdx, sizeof(u16) * sphereIdx.size() * MaxHairNodes);
+		{
+			u16* out = hairIdx + n * sphereIdx.size();
+			for (size_t k = 0; k < sphereIdx.size();)
+			{
+				const u16 cnt = sphereIdx[k];
+				out[k++] = cnt;
+				for (u16 j = 0; j < cnt; j++, k++)
+					out[k] = (u16)(sphereIdx[k] + n * sphereVerts.size());
+			}
+		}
 	}
 	nodes.clear();
+}
+
+// the renderer only reads the vertices at the end of the frame: two alternating halves
+void Hair::BeginFrame()
+{
+	static int half;
+	half ^= 1;
+	hairPoolUsed = half * HairPoolVerts;
 }
 
 void Hair::Update(float dt, const Mat4& positionTransform)
@@ -1124,7 +1163,7 @@ void Hair::Update(float dt, const Mat4& positionTransform)
 	Vec3 target = nodes[0], prev = nodes[0];
 	const float maxdist = 0.8f;
 	Vec3 side = Mat4::RotateZ(-PI / 2).TransformNormal(Forward);
-	// plano con normal Forward que pasa por nodes[0] + Forward
+	// plane with normal Forward passing through nodes[0] + Forward
 	Vec3 planeN = Forward;
 	float planeD = -Dot(Forward, nodes[0] + Forward);
 
@@ -1152,41 +1191,34 @@ void Hair::Update(float dt, const Mat4& positionTransform)
 void Hair::Draw(float alpha)
 {
 	if (nodes.empty()) return;
-	hairPoolIndex ^= 1;
-	HairVertex* out = hairPool[hairPoolIndex];
 	int n = (int)nodes.size() < MaxHairNodes ? (int)nodes.size() : MaxHairNodes;
+	const u32 nv = (u32)sphereVerts.size() * n;
+	const u32 limit = (hairPoolUsed < HairPoolVerts ? 1 : 2) * HairPoolVerts;
+	if (hairPoolUsed + nv > limit) return;
+	Gfx::WorldVertex* out = hairPool + hairPoolUsed;
+	Gfx::WorldVertex* start = out;
+	hairPoolUsed += nv;
 	Mat4 angle = Mat4::RotateZ(Forward.XY().Angle());
 	for (int i = 0; i < n; i++)
 	{
 		float lerp = i / (float)nodes.size();
 		float xz = Calc::Lerp(Calc::Lerp(3.2f, 3, Roundness), 1, lerp);
 		float y = Calc::Lerp(Calc::Lerp(4, 3, Roundness), Calc::Lerp(2, 1, Roundness), lerp);
-		// Scale * angle * Translation (fila) => T * angle * S
+		// Scale * angle * Translation (row vectors) => T * angle * S
 		Mat4 t = Mat4::Translate(nodes[i]) * angle * Mat4::Scale(Vec3(xz, y, xz) * Squish);
 		for (const Vec3& v : sphereVerts)
 		{
 			Vec3 p = t.TransformPoint(v);
-			Vec3 nn = v;   // la normal de la esfera unitaria (el original no la transforma)
-			HairVertex& hv = *out++;
+			Gfx::WorldVertex& hv = *out++;
 			hv.pos[0] = p.x; hv.pos[1] = p.y; hv.pos[2] = p.z;
-			hv.uv[0] = hv.uv[1] = 0.5f;
-			hv.nrm[0] = (s8)(nn.x * 127); hv.nrm[1] = (s8)(nn.y * 127); hv.nrm[2] = (s8)(nn.z * 127); hv.nrm[3] = 0;
+			// unit-sphere normal (the original doesn't transform it)
+			hv.nrm[0] = v.x; hv.nrm[1] = v.y; hv.nrm[2] = v.z;
 		}
 	}
-	GSPGPU_FlushDataCache(hairPool[hairPoolIndex], sizeof(HairVertex) * sphereVerts.size() * n);
-
-	C3D_FVUnifMtx4x4(GPU_VERTEX_SHADER, Gfx::scene.modelView, &Gfx::view);
-	Gfx::SetSceneParams(0);                         // Hair.Materials[0].Effects = 0
-	{
-		// premultiplicado: color * alpha
-		u32 r = (u32)(((Color >> 16) & 0xFF) * alpha), g = (u32)(((Color >> 8) & 0xFF) * alpha), b = (u32)((Color & 0xFF) * alpha);
-		Gfx::SetLitTexEnv(((u32)(alpha * 255) << 24) | (b << 16) | (g << 8) | r);
-	}
-	C3D_CullFace(GPU_CULL_NONE);
-	C3D_TexBind(0, Sprites::White());
-	C3D_BufInfo* buf = C3D_GetBufInfo();
-	BufInfo_Init(buf);
-	BufInfo_Add(buf, hairPool[hairPoolIndex], sizeof(HairVertex), 3, 0x210);
-	C3D_DrawElements(GPU_TRIANGLES, (int)sphereIdx.size() * n, C3D_UNSIGNED_SHORT, hairIdx);
-	C3D_CullFace(GPU_CULL_BACK_CCW);
+	// premultiplied: color * alpha; Hair.Materials[0].Effects = 0
+	u32 r = (u32)(((Color >> 16) & 0xFF) * alpha), g = (u32)(((Color >> 8) & 0xFF) * alpha), b = (u32)((Color & 0xFF) * alpha);
+	Gfx::SetCull(false);
+	Gfx::DrawLitWorld(Sprites::White(), start, nv, hairIdx, (u32)sphereIdx.size() * n,
+		((u32)(alpha * 255) << 24) | (b << 16) | (g << 8) | r, 0);
+	Gfx::SetCull(true);
 }

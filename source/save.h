@@ -1,4 +1,4 @@
-// Save.cs: opciones y récord del nivel, en sdmc:/3ds/celeste64/save.txt (texto clave=valor).
+// Save.cs: options and level record (key=value text).
 #pragma once
 #include <map>
 #include <set>
@@ -7,12 +7,12 @@
 struct LevelRecord
 {
 	std::string id = "0_FORSAKEN_CITY";
-	int checkpoint = 0;                       // índice del checkpoint (0 = Start)
-	std::set<std::string> strawberries;       // ids "mapa/n" (como el original: "{map}/{contador}")
+	int checkpoint = 0;                       // checkpoint index (0 = Start)
+	std::set<std::string> strawberries;       // ids "map/n" (like the original: "{map}/{counter}")
 	std::set<std::string> completedSubMaps;
 	std::map<std::string, int> flags;         // GRANNY, THEO, BADELINE...
 	int deaths = 0;
-	double time = 0;                          // segundos
+	double time = 0;                          // seconds
 
 	int GetFlag(const std::string& name) const { auto it = flags.find(name); return it == flags.end() ? 0 : it->second; }
 	void IncFlag(const std::string& name) { flags[name] = GetFlag(name) + 1; }
@@ -24,8 +24,8 @@ struct SaveData
 	bool speedrunTimer = false;
 	int musicVolume = 10;          // 0..10
 	int sfxVolume = 10;
-	int invertCamera = 0;          // 0 ninguno, 1 X, 2 Y, 3 ambos
-	bool fps30 = false;            // limitar a 30 cuadros por segundo
+	int invertCamera = 0;          // 0 none, 1 X, 2 Y, 3 both
+	bool fps30 = false;            // cap at 30 frames per second
 	LevelRecord record;
 
 	bool Load();

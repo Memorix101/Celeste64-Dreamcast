@@ -1,10 +1,10 @@
 #!/usr/bin/env python3
-"""Arma el modelo del banner 3D del menú HOME a partir del logo del juego.
+"""Builds the 3D HOME Menu banner model from the game logo.
 
-Toma Content/Models/logo.glb, lo mete bajo un nodo raíz que lo escala y centra para la
-cámara del menú HOME (en z = 44.786 mirando a -Z, 30° de campo vertical: a z = 0 se ven
-unas 24 x 40 unidades) y le agrega un balanceo suave en bucle, como el logo de la
-pantalla de título. Escribe un .glb que pycgfx convierte a CGFX.
+Takes Content/Models/logo.glb, puts it under a root node that scales and centers it for the
+HOME Menu camera (at z = 44.786 looking down -Z, 30° vertical field of view: about
+24 x 40 units are visible at z = 0) and adds a gentle looping sway, like the title
+screen logo. Writes a .glb that pycgfx converts to CGFX.
 
     tools/banner3d.py ext/Celeste64/Content/Models/logo.glb meta/banner_logo.glb
 """
@@ -14,12 +14,12 @@ import math
 import struct
 import sys
 
-HEIGHT = 19.0          # alto del logo en el banner (de ~24 visibles)
-CENTER_Y = 1.0         # la cámara está en y = 1
-PERIOD = 6.0           # segundos por vaivén
-SWAY_DEG = 12.0        # giro máximo a cada lado
-STEPS = 24             # fotogramas clave por vuelta
-TEXTURE_SIZE = 128     # el CGFX del banner no puede pasar de 512 KB: la textura de 256 no cabe
+HEIGHT = 19.0          # logo height in the banner (out of ~24 visible)
+CENTER_Y = 1.0         # the camera is at y = 1
+PERIOD = 6.0           # seconds per sway cycle
+SWAY_DEG = 12.0        # max rotation to each side
+STEPS = 24             # keyframes per cycle
+TEXTURE_SIZE = 128     # the banner CGFX can't exceed 512 KB: the 256 texture doesn't fit
 
 
 def read_glb(path):
@@ -59,7 +59,7 @@ def quat_rotate(q, v):
 
 
 def node_bounds(j, binary):
-    """Caja del logo en su espacio (nodos de un nivel, como logo.glb)."""
+    """Logo bounding box in its own space (single-level nodes, like logo.glb)."""
     lo, hi = [1e9] * 3, [-1e9] * 3
     for n in j['nodes']:
         if 'mesh' not in n:
@@ -100,7 +100,7 @@ def main(src, dst):
     lo, hi = node_bounds(j, binary)
     scale = HEIGHT / (hi[1] - lo[1])
     cy = (lo[1] + hi[1]) / 2
-    print(f'logo: {lo} .. {hi}, escala {scale:.2f}')
+    print(f'logo: {lo} .. {hi}, scale {scale:.2f}')
 
     root = {
         'name': 'Banner',
@@ -113,7 +113,7 @@ def main(src, dst):
     j['scenes'] = [{'name': 'Scene', 'nodes': [root_index]}]
     j['scene'] = 0
 
-    # balanceo: giro en Y que va y viene (seno), en bucle
+    # sway: back-and-forth rotation around Y (sine), looping
     times, quats = [], []
     for k in range(STEPS + 1):
         t = PERIOD * k / STEPS
@@ -129,7 +129,7 @@ def main(src, dst):
         'samplers': [{'input': tin, 'output': qout, 'interpolation': 'LINEAR'}],
         'channels': [{'sampler': 0, 'target': {'node': root_index, 'path': 'rotation'}}],
     }]
-    # textura más chica (pycgfx la guarda en RGBA4: 256x256 = 128 KB, 128x128 = 32 KB)
+    # smaller texture (pycgfx stores it as RGBA4: 256x256 = 128 KB, 128x128 = 32 KB)
     from PIL import Image
     for img in j['images']:
         bv = j['bufferViews'][img['bufferView']]
@@ -145,7 +145,7 @@ def main(src, dst):
         img['bufferView'] = len(j['bufferViews']) - 1
     j['buffers'][0]['byteLength'] = len(binary)
     write_glb(dst, j, binary)
-    print(f'escrito {dst}')
+    print(f'wrote {dst}')
 
 
 if __name__ == '__main__':

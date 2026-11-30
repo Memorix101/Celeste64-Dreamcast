@@ -1,4 +1,4 @@
-// Personajes (NPC.cs, Granny.cs, Theo.cs, Badeline.cs, Signpost.cs) y cinemáticas (Cutscene.cs).
+// Characters (NPC.cs, Granny.cs, Theo.cs, Badeline.cs, Signpost.cs) and cutscenes (Cutscene.cs).
 #pragma once
 #include <string>
 #include <vector>
@@ -12,7 +12,7 @@ struct Npc
 	int type = 0;
 	Vec3 position;
 	Vec2 facing = Vec2(0, -1);
-	std::string dialog;            // letreros: clave del diálogo
+	std::string dialog;            // signposts: dialog key
 	SkinnedModel* model = nullptr;
 	Mat4 transform = Mat4::Identity();
 	Hair hair;
@@ -41,9 +41,9 @@ namespace Cutscenes
 {
 	extern std::vector<Npc> npcs;
 
-	void InitNpcs();                 // modelos y parámetros de cada personaje
+	void InitNpcs();                 // models and parameters for each character
 	bool Active();
-	bool FreezeGame();               // la cinemática congela todo lo demás (desbloqueo de fresa)
+	bool FreezeGame();               // the cutscene freezes everything else (strawberry unlock)
 
 	void Interact(Npc& npc);
 	void StrawberryUnlock(Strawberry& s);
@@ -53,5 +53,5 @@ namespace Cutscenes
 	void LateUpdateNpcs();
 	void CollectSprites(Vec3 camLeft, Vec3 camUp);
 	void DrawNpcs();
-	void RenderUI();                 // franjas de cine y cuadro de diálogo (2D)
+	void RenderUI();                 // letterbox bars and dialog box (2D)
 }

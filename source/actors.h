@@ -1,5 +1,5 @@
-// Actores del nivel: fresas, bloques (sólidos dinámicos), resortes, cristales, plumas, banderas,
-// partículas, escombros y el pelo de Madeline.
+// Level actors: strawberries, blocks (dynamic solids), springs, crystals, feathers, flags,
+// particles, debris and Madeline's hair.
 #pragma once
 #include <string>
 #include <vector>
@@ -30,8 +30,8 @@ struct ParticleSystem
 struct Strawberry
 {
 	int id = 0;
-	std::string sid;               // "mapa/n" (Save.CurrentRecord.Strawberries)
-	bool hasBubble = false;        // BubbleTo: al recogerla, Madeline viaja en burbuja
+	std::string sid;               // "map/n" (Save.CurrentRecord.Strawberries)
+	bool hasBubble = false;        // BubbleTo: when collected, Madeline travels in a bubble
 	Vec3 bubbleTo;
 	Vec3 position;
 	bool locked = false;
@@ -42,7 +42,7 @@ struct Strawberry
 	bool destroyed = false;
 	float pointShadowAlpha = 1;
 	float scaleMultiplier = 1;
-	float unlockTimer = -1;          // animación al desbloquearse
+	float unlockTimer = -1;          // unlock animation
 	SkinnedModel* model = nullptr;
 	ParticleSystem particles{ { 10.0f, "spr_particle-star", Vec3(0, 0, 80), 1.0f, 1.2f } };
 
@@ -51,7 +51,7 @@ struct Strawberry
 	Mat4 WorldMatrix() const;
 };
 
-// ---------------------------------------------------------------- Solid.cs y sus derivados
+// ---------------------------------------------------------------- Solid.cs and its derived classes
 struct Block
 {
 	enum Kind { Falling = 1, Floaty, Moving, Traffic, Gate, Break, Cassette, DoubleDash, IntroCar };
@@ -64,7 +64,7 @@ struct Block
 	bool alive = true, visible = true;
 
 	// FallingBlock
-	int fstate = 0;            // 0 espera, 1 tiembla, 2 cae, 3 aterrizó, 4 reaparece
+	int fstate = 0;            // 0 waiting, 1 shaking, 2 falling, 3 landed, 4 respawning
 	bool triggered = false, hasEnd = false;
 	Vec3 endPosition;
 	float respawnDelay = 0;
@@ -102,7 +102,7 @@ struct Block
 	Vec3 RenderOffset() const { return position + shake; }
 };
 
-// ---------------------------------------------------------------- objetos
+// ---------------------------------------------------------------- objects
 struct Spring
 {
 	Vec3 base, position;
@@ -135,7 +135,7 @@ struct Feather
 struct Cassette
 {
 	Vec3 position;
-	std::string map;               // nivel extra al que lleva ("" = salir)
+	std::string map;               // extra level it leads to ("" = exit)
 	float tCooldown = 1.0f, tWiggle = 0, pointShadowAlpha = 1;
 	SkinnedModel* model = nullptr;
 	SkinnedModel* collectedModel = nullptr;
@@ -153,7 +153,7 @@ struct Coin
 
 struct CheckpointFlag
 {
-	int checkpoint = 0;     // índice en la lista de checkpoints
+	int checkpoint = 0;     // index into the checkpoint list
 	Vec3 position;
 	float tWiggle = 0;
 	SkinnedModel* modelOn = nullptr;
@@ -179,14 +179,15 @@ public:
 
 	void Init();
 	void Update(float dt, const Mat4& positionTransform);
-	void Draw(float alpha = 1);   // escenario ya enlazado; alpha < 1 = estela (premultiplicado)
+	void Draw(float alpha = 1);   // alpha < 1 = trail (premultiplied)
+	static void BeginFrame();     // once per frame, before drawing
 
 private:
 	std::vector<Vec3> nodes;
 	float wave = 0;
 };
 
-// ---------------------------------------------------------------- mundo de actores
+// ---------------------------------------------------------------- actor world
 namespace Actors
 {
 	extern std::vector<Strawberry> strawberries;
@@ -197,12 +198,12 @@ namespace Actors
 	extern std::vector<CheckpointFlag> flags;
 	extern std::vector<Cassette> cassettes;
 	extern std::vector<Coin> coins;
-	extern std::string mapName;              // mapa cargado ("1", "1-3"...)
+	extern std::string mapName;              // loaded map ("1", "1-3"...)
 	extern bool submap;                      // World.Entry.Submap
-	extern int beatCounter;                  // Game.audioBeatCounter (bloques de cassette)
+	extern int beatCounter;                  // Game.audioBeatCounter (cassette blocks)
 	bool AnyCoinRemaining();
 	void OnBeat(int index);                  // IListenToAudioCallback
-	void Clear();                            // descarga los actores del mapa
+	void Clear();                            // unloads the map's actors
 	extern std::vector<Debris> debris;
 	extern std::vector<Dust> dust;
 	extern float snowAmount;
@@ -217,23 +218,23 @@ namespace Actors
 	extern Player* player;
 	extern int currentCheckpoint;            // World.Entry.CheckPoint
 
-	// visibilidad (la pone main con el frustum del cuadro)
+	// visibility (set by main from the frame's frustum)
 	extern bool (*IsVisible)(Vec3 center, float radius);
-	// el desbloqueo de una fresa es una cinemática (la pone main)
+	// a strawberry unlock is a cutscene (set by main)
 	extern void (*OnStrawberryUnlock)(Strawberry& s);
 
 	void InitFloating(int groups);
 	float FloatingOffset(int group);
 	void LoadModels();
-	void AddedAll();                         // Added() de bloques y fresas (después de cargar todo)
-	void ResetForRespawn();                  // la recarga del mundo al reaparecer
+	void AddedAll();                         // Added() for blocks and strawberries (after everything is loaded)
+	void ResetForRespawn();                  // world reload on respawn
 
-	void UpdateSolids(float dt);             // bloques (antes que el jugador)
-	void Update(float dt);                   // resto de actores
+	void UpdateSolids(float dt);             // blocks (before the player)
+	void Update(float dt);                   // remaining actors
 	void Pickups(Player& p);                 // IPickup
 	void CollectSprites(Vec3 camPos, Vec3 camLeft, Vec3 camUp);
 	void DrawModels(bool onlyCollecting);
-	void DrawGhosts(C3D_Tex* white);         // fresas guardadas, cassettes y monedas recogidas (transparentes)
+	void DrawGhosts(Gfx::Texture* white);         // saved strawberries, collected cassettes and coins (transparent)
 
 	float Rng(float min, float max);
 }

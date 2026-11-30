@@ -1,55 +1,40 @@
 #include "sprites.h"
 #include "gfx.h"
 #include <stdio.h>
+#include <malloc.h>
 #include <string.h>
 #include <vector>
 
-#include "sprite_shbin.h"
-
-void logf_(const char* fmt, ...);
-
 namespace Sprites
 {
-	struct SVertex { float pos[3], uv[2]; u8 color[4]; };
-	struct Batch { C3D_Tex* tex; u32 first, count; };
+	using Gfx::SpriteVertex;
+	using Gfx::Texture;
 
-	static constexpr u32 PoolVerts = 16384;
-	static DVLB_s* dvlb;
-	static shaderProgram_s program;
-	static int uProj, uModelView;
-	static SVertex* pools[2];
-	static int poolIndex;
+	struct Batch { Texture* tex; u32 first, count; };
+
+	// a single buffer per frame: the renderer only reads the vertices in Gfx::EndFrame
+	static constexpr u32 PoolVerts = 24576;
+	static SpriteVertex* pool;
 	static u32 cursor;
 	static std::vector<Batch> batches3D, batchesPost;
-	static C3D_Tex* pendTex;
+	static Texture* pendTex;
 	static u32 pendFirst, pendCount;
-	static C3D_Tex whiteTex;
+	static bool additive;
 
 	struct Glyph { u32 code; float x, y, w, advance; };
 	static std::vector<Glyph> glyphs;
-	static C3D_Tex* fontTex;
-	static C3D_Tex* fontOutlineTex;
+	static Texture* fontTex;
+	static Texture* fontOutlineTex;
 	static float fontTexW = 1, fontTexH = 1, fontH = 1;
 
-	C3D_Tex* White() { return &whiteTex; }
+	Texture* White() { return Gfx::White(); }
 
 	void Init()
 	{
-		dvlb = DVLB_ParseFile((u32*)sprite_shbin, sprite_shbin_size);
-		shaderProgramInit(&program);
-		shaderProgramSetVsh(&program, &dvlb->DVLE[0]);
-		uProj = shaderInstanceGetUniformLocation(program.vertexShader, "projection");
-		uModelView = shaderInstanceGetUniformLocation(program.vertexShader, "modelView");
-		for (auto& p : pools)
-			p = (SVertex*)linearAlloc(sizeof(SVertex) * PoolVerts);
+		pool = (SpriteVertex*)memalign(32, sizeof(SpriteVertex) * PoolVerts);
 
-		C3D_TexInit(&whiteTex, 8, 8, GPU_RGBA8);
-		memset(whiteTex.data, 0xFF, whiteTex.size);
-		GSPGPU_FlushDataCache(whiteTex.data, whiteTex.size);
-		C3D_TexSetFilter(&whiteTex, GPU_NEAREST, GPU_NEAREST);
-
-		// fuente del juego (tools/convert.py: convert_font)
-		FILE* f = fopen("romfs:/font_ui.bin", "rb");
+		// game font (tools/convert.py: convert_font)
+		FILE* f = fopen(DATA_ROOT "font_ui.bin", "rb");
 		if (f)
 		{
 			u32 h[4];
@@ -71,187 +56,146 @@ namespace Sprites
 
 	void BeginFrame()
 	{
-		poolIndex ^= 1;
 		cursor = 0;
 		batches3D.clear();
 		batchesPost.clear();
+		pendCount = 0;
 	}
 
-	// la GPU lee memoria lineal sin pasar por la caché del CPU
-	static void flush(u32 first, u32 count)
-	{
-		GSPGPU_FlushDataCache(&pools[poolIndex][first], count * sizeof(SVertex));
-	}
-
-	static SVertex* alloc(u32 n)
+	static SpriteVertex* alloc(u32 n)
 	{
 		if (cursor + n > PoolVerts) return nullptr;
-		SVertex* v = &pools[poolIndex][cursor];
+		SpriteVertex* v = &pool[cursor];
 		cursor += n;
 		return v;
 	}
 
-	static void setVertex(SVertex& v, Vec3 p, float u, float t, Color4 c)
+	static inline u32 toARGB(Color4 c)
 	{
-		v.pos[0] = p.x; v.pos[1] = p.y; v.pos[2] = p.z;
-		v.uv[0] = u; v.uv[1] = t;
-		v.color[0] = (u8)(Calc::Clamp(c.r, 0, 1) * 255);
-		v.color[1] = (u8)(Calc::Clamp(c.g, 0, 1) * 255);
-		v.color[2] = (u8)(Calc::Clamp(c.b, 0, 1) * 255);
-		v.color[3] = (u8)(Calc::Clamp(c.a, 0, 1) * 255);
+		u32 r = (u32)(Calc::Clamp(c.r, 0, 1) * 255), g = (u32)(Calc::Clamp(c.g, 0, 1) * 255);
+		u32 b = (u32)(Calc::Clamp(c.b, 0, 1) * 255), a = (u32)(Calc::Clamp(c.a, 0, 1) * 255);
+		return (a << 24) | (r << 16) | (g << 8) | b;
 	}
 
-	// dos triángulos A-B-C, A-C-D; esquinas de textura como Foster (arriba-izq, arriba-der, abajo-der, abajo-izq)
+	// u, t in the 3DS convention (t = 1 at the top); the PVR has its origin at the top
+	static inline void setVertex(SpriteVertex& v, Vec3 p, float u, float t, u32 argb)
+	{
+		v.x = p.x; v.y = p.y; v.z = p.z;
+		v.u = u; v.v = 1.0f - t;
+		v.argb = argb;
+	}
+
+	// two triangles A-B-D, B-D-C (as a strip); texture corners like Foster (top-left, top-right, bottom-right, bottom-left)
 	static bool pushQuad(Vec3 a, Vec3 b, Vec3 c, Vec3 d, float u0, float t0, float u1, float t1, Color4 col, u32& first)
 	{
-		SVertex* v = alloc(6);
+		// one 4-vertex strip per quad (Gfx::DrawSprites): a, b, d, c
+		SpriteVertex* v = alloc(4);
 		if (!v) return false;
-		first = (u32)(v - pools[poolIndex]);
-		setVertex(v[0], a, u0, t0, col);
-		setVertex(v[1], b, u1, t0, col);
-		setVertex(v[2], c, u1, t1, col);
-		setVertex(v[3], a, u0, t0, col);
-		setVertex(v[4], c, u1, t1, col);
-		setVertex(v[5], d, u0, t1, col);
+		first = (u32)(v - pool);
+		const u32 argb = toARGB(col);
+		setVertex(v[0], a, u0, t0, argb);
+		setVertex(v[1], b, u1, t0, argb);
+		setVertex(v[2], d, u0, t1, argb);
+		setVertex(v[3], c, u1, t1, argb);
 		return true;
 	}
 
 	void Clear3D() { batches3D.clear(); batchesPost.clear(); }
 
-	void Quad(C3D_Tex* tex, Vec3 a, Vec3 b, Vec3 c, Vec3 d, Color4 color, bool post)
+	void Quad(Texture* tex, Vec3 a, Vec3 b, Vec3 c, Vec3 d, Color4 color, bool post)
 	{
 		if (!tex) return;
 		u32 first;
 		if (!pushQuad(a, b, c, d, 0, 1, 1, 0, color, first)) return;
 		std::vector<Batch>& list = post ? batchesPost : batches3D;
 		if (!list.empty() && list.back().tex == tex && list.back().first + list.back().count == first)
-			list.back().count += 6;
+			list.back().count += 4;
 		else
-			list.push_back({ tex, first, 6 });
+			list.push_back({ tex, first, 4 });
 	}
 
-	void QuadUV(C3D_Tex* tex, Vec3 a, Vec3 b, Vec3 c, Vec3 d, Vec2 uvA, Vec2 uvC, Color4 color)
+	void QuadUV(Texture* tex, Vec3 a, Vec3 b, Vec3 c, Vec3 d, Vec2 uvA, Vec2 uvC, Color4 color)
 	{
 		if (!tex) return;
 		u32 first;
 		if (!pushQuad(a, b, c, d, uvA.x, uvA.y, uvC.x, uvC.y, color, first)) return;
-		batches3D.push_back({ tex, first, 6 });
+		batches3D.push_back({ tex, first, 4 });
 	}
 
-	void Billboard(C3D_Tex* tex, Vec3 at, float size, Color4 color, Vec3 camLeft, Vec3 camUp, bool post)
+	void Billboard(Texture* tex, Vec3 at, float size, Color4 color, Vec3 camLeft, Vec3 camUp, bool post)
 	{
 		Vec3 left = camLeft * size, up = camUp * size;
 		Quad(tex, at + left + up, at - left + up, at - left - up, at + left - up, color, post);
 	}
 
-	static void bindSprites(const C3D_Mtx* proj, const C3D_Mtx* modelView)
+	void Billboards(Texture* tex, const Vec3* at, int count, float size, Color4 color, Vec3 camLeft, Vec3 camUp)
 	{
-		C3D_BindProgram(&program);
-		Gfx::MarkUnbound();
-		C3D_AttrInfo* attr = C3D_GetAttrInfo();
-		AttrInfo_Init(attr);
-		AttrInfo_AddLoader(attr, 0, GPU_FLOAT, 3);
-		AttrInfo_AddLoader(attr, 1, GPU_FLOAT, 2);
-		AttrInfo_AddLoader(attr, 2, GPU_UNSIGNED_BYTE, 4);
-		C3D_BufInfo* buf = C3D_GetBufInfo();
-		BufInfo_Init(buf);
-		BufInfo_Add(buf, pools[poolIndex], sizeof(SVertex), 3, 0x210);
-		C3D_FVUnifMtx4x4(GPU_VERTEX_SHADER, uProj, proj);
-		C3D_FVUnifMtx4x4(GPU_VERTEX_SHADER, uModelView, modelView);
-
-		C3D_TexEnv* env = C3D_GetTexEnv(0);
-		C3D_TexEnvInit(env);
-		C3D_TexEnvSrc(env, C3D_Both, GPU_TEXTURE0, GPU_PRIMARY_COLOR, GPU_PRIMARY_COLOR);
-		C3D_TexEnvFunc(env, C3D_Both, GPU_MODULATE);
-		for (int i = 1; i < 4; i++)
-			C3D_TexEnvInit(C3D_GetTexEnv(i));
-
-		// SpriteRenderer: BlendMode.Premultiply, sin descarte por alfa
-		C3D_AlphaBlend(GPU_BLEND_ADD, GPU_BLEND_ADD, GPU_ONE, GPU_ONE_MINUS_SRC_ALPHA, GPU_ONE, GPU_ONE_MINUS_SRC_ALPHA);
-		C3D_AlphaTest(false, GPU_ALWAYS, 0);
-		C3D_CullFace(GPU_CULL_NONE);
-	}
-
-	static void restoreState()
-	{
-		C3D_AlphaBlend(GPU_BLEND_ADD, GPU_BLEND_ADD, GPU_ONE, GPU_ZERO, GPU_ONE, GPU_ZERO);
-		C3D_AlphaTest(true, GPU_GREATER, 0x7F);
+		if (!tex || count <= 0) return;
+		SpriteVertex* v = alloc(4 * count);
+		if (!v) return;
+		const u32 first = (u32)(v - pool);
+		const u32 argb = toARGB(color);
+		const Vec3 l = camLeft * size, u = camUp * size;
+		// corners a = +l+u, b = -l+u, c = -l-u, d = +l-u, as a strip a, b, d, c (pushQuad)
+		const Vec3 oa = l + u, ob = u - l, od = l - u, oc = -l - u;
+		for (int i = 0; i < count; i++, v += 4)
+		{
+			const Vec3 p = at[i];
+			setVertex(v[0], p + oa, 0, 1, argb);
+			setVertex(v[1], p + ob, 1, 1, argb);
+			setVertex(v[2], p + od, 0, 0, argb);
+			setVertex(v[3], p + oc, 1, 0, argb);
+		}
+		if (!batches3D.empty() && batches3D.back().tex == tex && batches3D.back().first + batches3D.back().count == first)
+			batches3D.back().count += 4 * count;
+		else
+			batches3D.push_back({ tex, first, 4 * (u32)count });
 	}
 
 	void Flush3D()
 	{
 		if (batches3D.empty() && batchesPost.empty()) return;
-		bindSprites(&Gfx::projection, &Gfx::view);
-		flush(0, cursor);
-		// DepthCompare.Less sin escritura (aquí la profundidad va al revés: GREATER)
-		C3D_DepthTest(true, GPU_GREATER, GPU_WRITE_COLOR);
+		// SpriteRenderer: BlendMode.Premultiply, DepthCompare.Less without depth writes
+		Gfx::SetBlend(Gfx::Blend::Premul);
+		Gfx::SetCull(false);
+		Gfx::SetDepth(Gfx::Depth::Test);
 		for (const Batch& b : batches3D)
-		{
-			C3D_TexBind(0, b.tex);
-			C3D_DrawArrays(GPU_TRIANGLES, b.first, b.count);
-		}
+			Gfx::DrawSprites(b.tex, pool + b.first, b.count, false);
 		// Post: DepthCompare.Always
-		C3D_DepthTest(false, GPU_ALWAYS, GPU_WRITE_COLOR);
+		Gfx::SetDepth(Gfx::Depth::Always);
 		for (const Batch& b : batchesPost)
-		{
-			C3D_TexBind(0, b.tex);
-			C3D_DrawArrays(GPU_TRIANGLES, b.first, b.count);
-		}
-		C3D_DepthTest(true, GPU_GREATER, GPU_WRITE_ALL);
-		restoreState();
+			Gfx::DrawSprites(b.tex, pool + b.first, b.count, false);
+		batches3D.clear();
+		batchesPost.clear();
+		Gfx::ResetState();
 	}
 
 	// ---------------------------------------------------------------- 2D
-	static C3D_Mtx ortho, identity;
-
 	void Begin2D()
 	{
 		pendCount = 0;
-		Mtx_OrthoTilt(&ortho, 0.0f, 400.0f, 240.0f, 0.0f, 1.0f, -1.0f, true);
-		Mtx_Identity(&identity);
-		bindSprites(&ortho, &identity);
-		C3D_DepthTest(false, GPU_ALWAYS, GPU_WRITE_COLOR);
+		additive = false;
+		Gfx::SetBlend(Gfx::Blend::Premul);
+		Gfx::SetCull(false);
+		Gfx::SetDepth(Gfx::Depth::Always);
 	}
 
-	void Begin2DBottom()
+	void Flush2D()
 	{
+		if (!pendCount) return;
+		Gfx::DrawSprites(pendTex, pool + pendFirst, pendCount, true);
 		pendCount = 0;
-		Mtx_OrthoTilt(&ortho, 0.0f, 320.0f, 240.0f, 0.0f, 1.0f, -1.0f, true);
-		Mtx_Identity(&identity);
-		bindSprites(&ortho, &identity);
-		C3D_DepthTest(false, GPU_ALWAYS, GPU_WRITE_COLOR);
-	}
-
-	void Begin2DTarget(float width, float height)
-	{
-		pendCount = 0;
-		Mtx_Ortho(&ortho, 0.0f, width, 0.0f, height, 1.0f, -1.0f, true);
-		Mtx_Identity(&identity);
-		bindSprites(&ortho, &identity);
-		C3D_DepthTest(false, GPU_ALWAYS, GPU_WRITE_ALL);
 	}
 
 	void SetAdditive(bool on)
 	{
 		Flush2D();
-		if (on) C3D_AlphaBlend(GPU_BLEND_ADD, GPU_BLEND_ADD, GPU_ONE, GPU_ONE, GPU_ONE, GPU_ONE);
-		else C3D_AlphaBlend(GPU_BLEND_ADD, GPU_BLEND_ADD, GPU_ONE, GPU_ONE_MINUS_SRC_ALPHA, GPU_ONE, GPU_ONE_MINUS_SRC_ALPHA);
+		additive = on;
+		Gfx::SetBlend(on ? Gfx::Blend::Additive : Gfx::Blend::Premul);
 	}
 
-
-
-	// lote 2D pendiente: se dibuja de una vez al cambiar de textura o de estado (como el Batcher de Foster)
-
-	void Flush2D()
-	{
-		if (!pendCount) return;
-		flush(pendFirst, pendCount);
-		C3D_TexBind(0, pendTex);
-		C3D_DrawArrays(GPU_TRIANGLES, pendFirst, pendCount);
-		pendCount = 0;
-	}
-
-	static void queue2D(C3D_Tex* tex, u32 first, u32 count)
+	// pending 2D batch: closed when the texture or state changes (like Foster's Batcher)
+	static void queue2D(Texture* tex, u32 first, u32 count)
 	{
 		if (tex != pendTex || first != pendFirst + pendCount)
 		{
@@ -262,35 +206,38 @@ namespace Sprites
 		pendCount += count;
 	}
 
-	static void draw2D(C3D_Tex* tex, Vec2 a, Vec2 b, Vec2 c, Vec2 d, float u0, float t0, float u1, float t1, Color4 col)
+	static void draw2D(Texture* tex, Vec2 a, Vec2 b, Vec2 c, Vec2 d, float u0, float t0, float u1, float t1, Color4 col)
 	{
 		u32 first;
 		if (!tex || !pushQuad(Vec3(a, 0), Vec3(b, 0), Vec3(c, 0), Vec3(d, 0), u0, t0, u1, t1, col, first)) return;
-		queue2D(tex, first, 6);
+		queue2D(tex, first, 4);
 	}
 
-	void Image2DUV(C3D_Tex* tex, Vec2 a, Vec2 b, Vec2 c, Vec2 d, Vec2 uvA, Vec2 uvC, Color4 color)
+	void Image2DUV(Texture* tex, Vec2 a, Vec2 b, Vec2 c, Vec2 d, Vec2 uvA, Vec2 uvC, Color4 color)
 	{
 		draw2D(tex, a, b, c, d, uvA.x, uvA.y, uvC.x, uvC.y, color);
 	}
 
 	void Rect2D(float x, float y, float w, float h, Color4 color)
 	{
-		draw2D(&whiteTex, Vec2(x, y), Vec2(x + w, y), Vec2(x + w, y + h), Vec2(x, y + h), 0, 1, 1, 0, color);
+		draw2D(White(), Vec2(x, y), Vec2(x + w, y), Vec2(x + w, y + h), Vec2(x, y + h), 0, 1, 1, 0, color);
 	}
 
 	void Triangle2D(Vec2 a, Vec2 b, Vec2 c, Color4 color)
 	{
-		SVertex* v = alloc(3);
+		// a quad with its last corner repeated (the second triangle is degenerate)
+		SpriteVertex* v = alloc(4);
 		if (!v) return;
-		u32 first = (u32)(v - pools[poolIndex]);
-		setVertex(v[0], Vec3(a, 0), 0, 0, color);
-		setVertex(v[1], Vec3(b, 0), 0, 0, color);
-		setVertex(v[2], Vec3(c, 0), 0, 0, color);
-		queue2D(&whiteTex, first, 3);
+		u32 first = (u32)(v - pool);
+		const u32 argb = toARGB(color);
+		setVertex(v[0], Vec3(a, 0), 0, 0, argb);
+		setVertex(v[1], Vec3(b, 0), 0, 0, argb);
+		setVertex(v[2], Vec3(c, 0), 0, 0, argb);
+		setVertex(v[3], Vec3(c, 0), 0, 0, argb);
+		queue2D(White(), first, 4);
 	}
 
-	void Image2D(C3D_Tex* tex, float x, float y, float w, float h, Color4 color)
+	void Image2D(Texture* tex, float x, float y, float w, float h, Color4 color)
 	{
 		draw2D(tex, Vec2(x, y), Vec2(x + w, y), Vec2(x + w, y + h), Vec2(x, y + h), 0, 1, 1, 0, color);
 	}
@@ -326,8 +273,8 @@ namespace Sprites
 
 	static void textPass(const char* text, float x, float y, Color4 color, int maxChars, float scale = 1, bool outline = false)
 	{
-		C3D_Tex* tex = outline ? fontOutlineTex : fontTex;
-		const float pad = outline ? 1.0f : 0.0f;   // el contorno se sale 1 px a cada lado
+		Texture* tex = outline ? fontOutlineTex : fontTex;
+		const float pad = outline ? 1.0f : 0.0f;   // the outline extends 1 px on each side
 		float x0 = x;
 		int n = 0;
 		for (const char* c = text; *c && (maxChars < 0 || n < maxChars); c++, n++)
@@ -339,8 +286,8 @@ namespace Sprites
 			{
 				float u0 = (g->x - pad) / fontTexW, u1 = (g->x + g->w + pad) / fontTexW;
 				float t0 = 1.0f - g->y / fontTexH, t1 = 1.0f - (g->y + fontH) / fontTexH;
-				float w = (g->w + 2 * pad) * scale, h = fontH * scale, x0 = x - pad * scale;
-				draw2D(tex, Vec2(x0, y), Vec2(x0 + w, y), Vec2(x0 + w, y + h), Vec2(x0, y + h), u0, t0, u1, t1, color);
+				float w = (g->w + 2 * pad) * scale, h = fontH * scale, gx = x - pad * scale;
+				draw2D(tex, Vec2(gx, y), Vec2(gx + w, y), Vec2(gx + w, y + h), Vec2(gx, y + h), u0, t0, u1, t1, color);
 			}
 			x += g->advance * scale;
 		}
@@ -348,7 +295,7 @@ namespace Sprites
 
 	float Text2D(const char* text, float x, float y, Color4 color, bool outline, int maxChars, float scale)
 	{
-		// UI.Text: contorno negro (ya dibujado en la tira de contorno) y el texto encima
+		// UI.Text: black outline (pre-rendered in the outline atlas) with the text on top
 		if (outline)
 			textPass(text, x, y, Color4(1, 1, 1, 1) * color.a, maxChars, scale, true);
 		textPass(text, x, y, color, maxChars, scale);
@@ -365,6 +312,6 @@ namespace Sprites
 	void End2D()
 	{
 		Flush2D();
-		restoreState();
+		Gfx::ResetState();
 	}
 }

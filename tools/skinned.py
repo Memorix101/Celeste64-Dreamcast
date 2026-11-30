@@ -1,16 +1,16 @@
-"""Conversión de modelos con huesos (.glb) al formato .mdl de la 3DS.
+"""Converts skinned models (.glb) to the 3DS .mdl format.
 
-Formato .mdl (little-endian):
-  cabecera  '<4sIIIIIII'  magic 'C64M', versión, nVerts, nIdx, nPartes, nHuesos, nAnims, nMateriales
-  raíz      12f           matriz 3x4 (filas) de los ancestros que no son huesos (p. ej. "Armature")
-  materiales nMat x (nombre[32], textura[32])
-  partes    nPartes x '<3I' (material, inicioÍndice, cantidad)
-  huesos    nHuesos x ('<i' padre, 12f inversa de bind 3x4, 10f reposo t3 q4 s3, nombre[16])
-  anims     nAnims x (nombre[32], '<IfI' cuadros, duración, desplazamiento en floats)
-  datos de animación: por cuadro, por hueso: 10f (t3, q4 xyzw, s3)
-  vértices  nVerts x '<5f4b4B4B' (pos, uv, normal, huesos*3, pesos*255)
-  índices   nIdx x u16 (alineado a 4 bytes)
-Las animaciones se muestrean a ANIM_FPS cuadros por segundo; la 3DS interpola entre cuadros.
+.mdl format (little-endian):
+  header    '<4sIIIIIII'  magic 'C64M', version, nVerts, nIdx, nParts, nBones, nAnims, nMaterials
+  root      12f           3x4 matrix (rows) of the ancestors that aren't bones (e.g. "Armature")
+  materials nMat x (name[32], texture[32])
+  parts     nParts x '<3I' (material, start, count) in u16 words of the index stream
+  bones     nBones x ('<i' parent, 12f inverse bind 3x4, 10f rest pose t3 q4 s3, name[16])
+  anims     nAnims x (name[32], '<IfI' frames, duration, offset in floats)
+  animation data: per frame, per bone: 10f (t3, q4 xyzw, s3)
+  vertices  nVerts x '<5f4b4B4B' (pos, uv, normal, bones*3, weights*255)
+  indices   nIdx x u16 (4-byte aligned): per part, triangle strips [n, n indices]... (version 2)
+Animations are sampled at ANIM_FPS frames per second; the 3DS interpolates between frames.
 """
 import json
 import math
@@ -20,7 +20,7 @@ import struct
 import convert as c
 
 MODEL_MAGIC = b'C64M'
-MODEL_VERSION = 1
+MODEL_VERSION = 2   # 2: parts are lists of triangle strips (fewer vertices to the PVR's TA)
 ANIM_FPS = 30.0
 
 
@@ -73,7 +73,7 @@ def _sample(times, values, interp, t, is_quat):
 
 
 def _inverse_affine(m):
-    # inversa de una matriz afín 4x4 (parte lineal 3x3 + traslación)
+    # inverse of a 4x4 affine matrix (3x3 linear part + translation)
     a = [row[:3] for row in m[:3]]
     det = (a[0][0] * (a[1][1] * a[2][2] - a[1][2] * a[2][1]) - a[0][1] * (a[1][0] * a[2][2] - a[1][2] * a[2][0])
            + a[0][2] * (a[1][0] * a[2][1] - a[1][1] * a[2][0]))
@@ -105,7 +105,7 @@ def convert_skinned(content, name, bank, romfs):
         return _convert_static(j, binary, name, bank, romfs)
     skin = j['skins'][0]
     joints = list(skin['joints'])
-    # orden padre-antes-que-hijo
+    # parent-before-child order
     order = []
     def depth(n):
         d = 0
@@ -113,8 +113,8 @@ def convert_skinned(content, name, bank, romfs):
             n = parent[n]
             d += 1
         return d
-    # los ancestros de los huesos también se exportan como huesos (fijos salvo que una animación los mueva),
-    # así toda la jerarquía queda dentro del modelo y la raíz es la identidad
+    # bone ancestors are exported as bones too (fixed unless an animation moves them),
+    # so the whole hierarchy lives inside the model and the root is the identity
     exported = set(joints)
     for jn_ in joints:
         a = parent.get(jn_)
@@ -122,8 +122,8 @@ def convert_skinned(content, name, bank, romfs):
             exported.add(a)
             a = parent.get(a)
     order = sorted(exported, key=lambda n: (depth(n), n))
-    remap = {node: i for i, node in enumerate(order)}            # nodo -> índice nuevo
-    old_index = {node: i for i, node in enumerate(joints)}        # nodo -> índice en JOINTS_0
+    remap = {node: i for i, node in enumerate(order)}            # node -> new index
+    old_index = {node: i for i, node in enumerate(joints)}        # node -> index in JOINTS_0
 
     def rest_world(n):
         m = _trs_matrix(*_node_trs(nodes[n]))
@@ -139,9 +139,9 @@ def convert_skinned(content, name, bank, romfs):
             inv_bind[node] = _inverse_affine(rest_world(node))
     root = c.mat_identity()
     if len(order) + 1 > 24:
-        raise ValueError(f'{name}: {len(order)} huesos, el máximo es 24')
+        raise ValueError(f'{name}: {len(order)} bones, the maximum is 24')
 
-    # ---- materiales y texturas
+    # ---- materials and textures
     images = []
     for img in j.get('images', []):
         view = j['bufferViews'][img['bufferView']]
@@ -153,7 +153,7 @@ def convert_skinned(content, name, bank, romfs):
         key = bank.by_bytes(images[j['textures'][tex['index']]['source']]) if tex else ''
         materials.append((m.get('name', ''), key))
 
-    # ---- mallas (en espacio de bind: los nodos de malla con skin se ignoran, como dice glTF)
+    # ---- meshes (in bind space: skinned mesh node transforms are ignored, as glTF specifies)
     verts, indices, parts = bytearray(), [], []
     nverts = 0
     by_mat = {}
@@ -173,9 +173,9 @@ def convert_skinned(content, name, bank, romfs):
                 continue
             by_mat.setdefault(p.get('material', 0), []).append((pos, nrm, uv, jn, wt, wacc, idx))
 
-    # ---- mallas rígidas (sin skin): se pegan al hueso del que cuelgan, o a un hueso fijo extra.
-    # SkinnedModel.Render las dibuja con la matriz de su nodo; con bind == reposo basta con la matriz
-    # de reposo del nodo y el peso completo a ese hueso.
+    # ---- rigid meshes (no skin): attached to the bone they hang from, or to an extra fixed bone.
+    # SkinnedModel.Render draws them with their node's matrix; with bind == rest, the node's rest
+    # matrix and full weight on that bone are enough.
     node_world = {}
     def world_of(n):
         if n not in node_world:
@@ -209,7 +209,7 @@ def convert_skinned(content, name, bank, romfs):
             wt = [(1.0, 0.0, 0.0, 0.0)] * len(pos)
             by_mat.setdefault(p.get('material', 0), []).append((pos, nrm, uv, jn, wt, {'componentType': 5126, 'rigid': True}, idx))
     if static_joint is not None:
-        # hueso fijo: reposo identidad e inversa de bind = inversa(raíz) => matriz de piel = identidad
+        # fixed bone: identity rest pose and inverse bind = inverse(root) => skin matrix = identity
         order.append('static')
         inv_bind['static'] = _inverse_affine(root)
 
@@ -225,7 +225,7 @@ def convert_skinned(content, name, bank, romfs):
                     w = [x / 65535 for x in w]
                 total = sum(w) or 1.0
                 wb = [round(x / total * 255) for x in w]
-                wb[wb.index(max(wb))] += 255 - sum(wb)          # que sumen exactamente 255
+                wb[wb.index(max(wb))] += 255 - sum(wb)          # make them sum to exactly 255
                 if wacc.get('rigid'):
                     jb = [i * 3 for i in jn[k]]
                 else:
@@ -236,9 +236,9 @@ def convert_skinned(content, name, bank, romfs):
             indices += [base + i for i in idx]
         parts.append((mat, istart, len(indices) - istart))
     if nverts > 65535:
-        raise ValueError(f'{name}: demasiados vértices')
+        raise ValueError(f'{name}: too many vertices')
 
-    # ---- animaciones
+    # ---- animations
     rest = {node: (_node_trs(nodes[node]) if node != 'static' else ([0, 0, 0], [0, 0, 0, 1], [1, 1, 1])) for node in order}
     anims, data = [], []
     for an in j.get('animations', []):
@@ -270,7 +270,9 @@ def convert_skinned(content, name, bank, romfs):
                 data += list(tr) + list(q) + list(sc)
         anims.append((an['name'], frames, dur, offset))
 
-    # ---- escribir
+    # ---- write
+    ntris = len(indices) // 3
+    parts, indices = _strip_parts(parts, indices)
     out = bytearray()
     out += struct.pack('<4sIIIIIII', MODEL_MAGIC, MODEL_VERSION, nverts, len(indices) + (len(indices) % 2),
                        len(parts), len(order), len(anims), len(materials))
@@ -297,11 +299,22 @@ def convert_skinned(content, name, bank, romfs):
     os.makedirs(os.path.join(romfs, 'models'), exist_ok=True)
     with open(os.path.join(romfs, 'models', name + '.mdl'), 'wb') as f:
         f.write(out)
-    print(f'modelo {name}: {nverts} vértices, {len(indices) // 3} triángulos, {len(order)} huesos, '
-          f'{len(anims)} animaciones ({", ".join(a[0] for a in anims)}), {len(out) / 1024:.0f} KB')
+    print(f'model {name}: {nverts} vertices, {ntris} triangles ({len(indices)} strip words), {len(order)} bones, '
+          f'{len(anims)} animations ({", ".join(a[0] for a in anims)}), {len(out) / 1024:.0f} KB')
+
+
+def _strip_parts(parts, indices):
+    """Triangle lists -> strips per part (convert.stripify, same format as the level)."""
+    out_parts, words = [], []
+    for mat, istart, cnt in parts:
+        w = c.stripify(indices[istart:istart + cnt])
+        out_parts.append((mat, len(words), len(w)))
+        words += w
+    return out_parts, words
 
 
 def _write_model(name, romfs, root, materials, parts, joints, anims, data, verts, nverts, indices):
+    parts, indices = _strip_parts(parts, list(indices))
     out = bytearray()
     out += struct.pack('<4sIIIIIII', MODEL_MAGIC, MODEL_VERSION, nverts, len(indices) + (len(indices) % 2),
                        len(parts), len(joints), len(anims), len(materials))
@@ -327,7 +340,7 @@ def _write_model(name, romfs, root, materials, parts, joints, anims, data, verts
 
 
 def _convert_static(j, binary, name, bank, romfs):
-    """Modelo sin huesos: nodos horneados en los vértices y un único hueso identidad."""
+    """Model without bones: nodes baked into the vertices and a single identity bone."""
     images = []
     for img in j.get('images', []):
         view = j['bufferViews'][img['bufferView']]
@@ -358,4 +371,4 @@ def _convert_static(j, binary, name, bank, romfs):
     ident = c.mat_identity()
     joints = [(-1, ident, [0, 0, 0, 0, 0, 0, 1, 1, 1, 1], 'Root')]
     size = _write_model(name, romfs, ident, materials, parts, joints, [], [], verts, nverts, list(indices))
-    print(f'modelo {name}: {nverts} vértices, {len(indices) // 3} triángulos, estático, {size / 1024:.0f} KB')
+    print(f'model {name}: {nverts} vertices, {len(indices) // 3} triangles, static, {size / 1024:.0f} KB')

@@ -3,11 +3,11 @@
 #include "input.h"
 #include "sprites.h"
 
-// Menu.cs a escala 240/360
+// Menu.cs at 240/360 scale
 static constexpr float K = 240.0f / 360.0f;
 static constexpr float Spacing = 4 * K;
 static constexpr float SpacerHeight = 12 * K;
-static constexpr float TitleScale = 0.75f;   // (el texto no se escala; el título va en gris)
+static constexpr float TitleScale = 0.75f;   // (text isn't scaled; the title is drawn in gray)
 
 std::string Menu::Item::Label() const
 {

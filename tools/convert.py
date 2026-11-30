@@ -1,14 +1,17 @@
 #!/usr/bin/env python3
-"""Convierte assets de Celeste 64 al formato del port de 3DS.
+"""Converts Celeste 64 assets to the Dreamcast port's format (derived from the 3DS one).
 
-Uso: tools/.venv/bin/python -I tools/convert.py <carpeta Content> <carpeta romfs> [mapa]
+Usage: python3 -P tools/convert.py <Content folder> <cd_root folder> [map]
 
-Replica lo que hace Celeste64/Source/Data/Map.cs (con Sledge.Formats.Map 1.2.x):
-  - parsea el .map de TrenchBroom (formato Quake estándar),
-  - genera los polígonos de cada brush cortando planos,
-  - calcula las UV igual que Map.CalculateRotatedUV/CalculateUV,
-  - escala por 0.2 (baseTransform),
-y además agrupa todo en trozos para descartar lo que no se ve en la 3DS.
+Textures are written as .dt (KallistiOS pvrtex): twiddled, VQ-compressed for the large ones and
+mipmapped for the square level textures.
+
+Replicates what Celeste64/Source/Data/Map.cs does (with Sledge.Formats.Map 1.2.x):
+  - parses the TrenchBroom .map (standard Quake format),
+  - builds each brush's polygons by clipping planes,
+  - computes UVs the same way as Map.CalculateRotatedUV/CalculateUV,
+  - scales by 0.2 (baseTransform),
+and also groups everything into chunks to cull what isn't visible on the 3DS.
 """
 import hashlib
 import io
@@ -25,18 +28,20 @@ from collections import defaultdict
 from PIL import Image
 
 SCALE = 0.2               # Map.baseTransform
-CHUNK = 100.0             # tamaño del trozo en unidades del mundo (ya escaladas)
-TEX3DS = '/opt/devkitpro/tools/bin/tex3ds'
-SKY_FACE = 256            # lado de cada cara del skybox en la 3DS
+CHUNK = 100.0             # chunk size in world units (already scaled)
+PVRTEX = os.environ.get('PVRTEX', '/opt/toolchains/dc/kos/utils/pvrtex/pvrtex')
+TEX_EXT = '.dt'
+VQ_MIN = 64               # minimum side length for VQ compression (small ones gain nothing)
+SKY_FACE = 256            # side length of each skybox face on the 3DS
 LEVEL_MAGIC = b'C64L'
-LEVEL_VERSION = 9
+LEVEL_VERSION = 10        # 10: parts are lists of triangle strips
 
-# clases cuyos brushes se dibujan (Map.cs: estáticos, decoraciones y actores IsSolidGeometry)
+# classes whose brushes are drawn (Map.cs: static brushes, decorations and IsSolidGeometry actors)
 GEOMETRY_CLASSES = {
     'worldspawn', 'func_group', 'Decoration', 'FloatingDecoration',
 }
 
-# sólidos que se mueven o desaparecen (Map.cs: IsSolidGeometry): cada uno es un actor con su malla y colisión locales
+# solids that move or disappear (Map.cs: IsSolidGeometry): each one is an actor with its own local mesh and collision
 DYNAMIC_CLASSES = {
     'FallingBlock': 1, 'FloatyBlock': 2, 'MovingBlock': 3, 'TrafficBlock': 4, 'GateBlock': 5,
     'BreakBlock': 6, 'CassetteBlock': 7, 'DoubleDashPuzzleBlock': 8,
@@ -47,7 +52,7 @@ def skip_texture(name):
     return name.startswith('__') or name in ('TB_empty', 'invisible')
 
 
-# ---------------------------------------------------------------- vectores
+# ---------------------------------------------------------------- vectors
 def sub(a, b): return (a[0] - b[0], a[1] - b[1], a[2] - b[2])
 def add(a, b): return (a[0] + b[0], a[1] + b[1], a[2] + b[2])
 def mul(a, s): return (a[0] * s, a[1] * s, a[2] * s)
@@ -61,12 +66,12 @@ def norm(a):
 
 
 def rotate(v, axis, ang):
-    """Igual que Vector3.Transform(v, Matrix.CreateFromAxisAngle(axis, ang))."""
+    """Same as Vector3.Transform(v, Matrix.CreateFromAxisAngle(axis, ang))."""
     c, s = math.cos(ang), math.sin(ang)
     return add(add(mul(v, c), mul(cross(axis, v), s)), mul(axis, dot(axis, v) * (1 - c)))
 
 
-# ---------------------------------------------------------------- parseo .map
+# ---------------------------------------------------------------- .map parsing
 FACE_RE = re.compile(r'^\(\s*([^)]+)\)\s*\(\s*([^)]+)\)\s*\(\s*([^)]+)\)\s+(\S+)\s+(.+)$')
 KV_RE = re.compile(r'^"([^"]*)"\s+"([^"]*)"$')
 
@@ -95,11 +100,11 @@ def parse_map(path):
         else:
             m = FACE_RE.match(line)
             if not m:
-                raise ValueError(f'Cara inválida: {line}')
+                raise ValueError(f'Invalid face: {line}')
             pts = [tuple(float(x) for x in m.group(i).split()) for i in (1, 2, 3)]
             nums = [float(x) for x in m.group(5).split()]
             a, b, c = pts
-            # Sledge: Plane.CreateFromVertices(c, b, a) -> normal hacia afuera
+            # Sledge: Plane.CreateFromVertices(c, b, a) -> outward-facing normal
             n = norm(cross(sub(b, c), sub(a, c)))
             stack[-1].append({
                 'n': n, 'd': dot(n, c), 'tex': m.group(4),
@@ -109,13 +114,13 @@ def parse_map(path):
     return entities
 
 
-# ---------------------------------------------------------------- geometría de brushes
+# ---------------------------------------------------------------- brush geometry
 def face_polygon(face, brush):
-    """Polígono convexo de una cara: un cuadrado enorme en su plano recortado por los demás."""
+    """Convex polygon of a face: a huge square on its plane, clipped by all the others."""
     n, d = face['n'], face['d']
     ref = (0.0, 0.0, 1.0) if abs(n[2]) < 0.9 else (1.0, 0.0, 0.0)
     u = norm(cross(ref, n))
-    v = cross(n, u)                     # u x v = n -> el cuadrado queda CCW visto desde afuera
+    v = cross(n, u)                     # u x v = n -> the square is CCW seen from outside
     c = mul(n, d)
     R = 1e6
     poly = [add(c, add(mul(u, sx * R), mul(v, sy * R))) for sx, sy in ((-1, -1), (1, -1), (1, 1), (-1, 1))]
@@ -124,7 +129,7 @@ def face_polygon(face, brush):
             continue
         on, od = other['n'], other['d']
         if dot(on, n) > 0.99999 and abs(od - d) < 1e-3:
-            continue  # plano duplicado
+            continue  # duplicate plane
         out = []
         for i in range(len(poly)):
             p, q = poly[i], poly[(i + 1) % len(poly)]
@@ -137,7 +142,7 @@ def face_polygon(face, brush):
         poly = out
         if len(poly) < 3:
             return None
-    # limpia vértices repetidos
+    # remove repeated vertices
     clean = []
     for p in poly:
         if not clean or dot(sub(p, clean[-1]), sub(p, clean[-1])) > 1e-6:
@@ -171,7 +176,7 @@ def uv_axes(face):
     return rotate(uaxis, rot_axis, ang), rotate(vaxis, rot_axis, ang)
 
 
-# ---------------------------------------------------------------- texturas
+# ---------------------------------------------------------------- textures
 def find_textures(content):
     found = {}
     root = os.path.join(content, 'Textures')
@@ -199,15 +204,45 @@ def alpha_format(img):
     return 'rgba4' if partial else 'rgba5551'
 
 
-def write_t3x(img, out_path, work_dir, mipmaps=True):
+PVR_FORMATS = {'rgb565': 'RGB565', 'rgba5551': 'ARGB1555', 'rgba4': 'ARGB4444'}
+
+
+def premultiply(img):
+    """RGB * A: the game blends like Foster (ONE, 1 - SRC_ALPHA), so transparent areas must be black."""
+    from PIL import ImageChops
+    r, g, b, a = img.convert('RGBA').split()
+    return Image.merge('RGBA', (ImageChops.multiply(r, a), ImageChops.multiply(g, a), ImageChops.multiply(b, a), a))
+
+
+def write_t3x(img, out_path, work_dir, mipmaps=True, premul=True):
+    """Writes the texture for the PVR (.dt). The function name comes from the 3DS port."""
+    if out_path.endswith('.t3x'):
+        out_path = out_path[:-4] + TEX_EXT
     os.makedirs(os.path.dirname(out_path), exist_ok=True)
+    os.makedirs(work_dir, exist_ok=True)
+    w, h = img.size
+    pw, ph = pot(w), pot(h)
+    if (pw, ph) != (w, h):
+        img = img.resize((pw, ph), Image.BOX)
+    fmt = alpha_format(img)
+    if premul and fmt != 'rgb565':
+        img = premultiply(img)
+    # C64_KEEP_TEX=1: reuse .dt files that already exist (faster when only the geometry changed)
+    if os.environ.get('C64_KEEP_TEX') and os.path.exists(out_path):
+        return fmt
     tmp = os.path.join(work_dir, os.path.basename(out_path) + '.png')
     img.save(tmp)
-    fmt = alpha_format(img)
-    cmd = [TEX3DS, '-f', fmt, '-z', 'auto', '-o', out_path, tmp]
-    if mipmaps:
-        cmd[1:1] = ['-m', 'box']
-    subprocess.run(cmd, check=True, stdout=subprocess.DEVNULL)
+    cmd = [PVRTEX, '-i', tmp, '-o', out_path, '-f', PVR_FORMATS[fmt]]
+    square = pw == ph
+    # mipmaps: the PVR only supports them on square textures
+    if mipmaps and square and pw >= 16:
+        cmd += ['-m']
+    # VQ: 1/8 the size (plus the 2 KB codebook)
+    if square and pw >= VQ_MIN:
+        cmd += ['-c']
+    if fmt == 'rgba4':
+        cmd += ['-d']   # dither for the 4-bit alpha
+    subprocess.run(cmd, check=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
     return fmt
 
 
@@ -222,17 +257,17 @@ def convert_texture(src, out_path, work_dir):
 
 
 def convert_skybox(src, out_dir, name, work_dir):
-    """Corta el skybox en 6 caras (Skybox.cs: bloques de ancho/4)."""
+    """Cuts the skybox into 6 faces (Skybox.cs: blocks of width/4)."""
     img = Image.open(src).convert('RGBA')
     block = img.width // 4
     faces = {'u': (0, 0), 'd': (0, 2), 'n': (0, 1), 'e': (1, 1), 's': (2, 1), 'w': (3, 1)}
     for key, (bx, by) in faces.items():
         face = img.crop((bx * block, by * block, (bx + 1) * block, (by + 1) * block))
         face = face.resize((SKY_FACE, SKY_FACE), Image.BOX)
-        write_t3x(face, os.path.join(out_dir, f'{name}_{key}.t3x'), work_dir, mipmaps=False)
+        write_t3x(face, os.path.join(out_dir, f'{name}_{key}' + TEX_EXT), work_dir, mipmaps=False, premul=False)
 
 
-# ---------------------------------------------------------------- matrices (vector columna: M @ v)
+# ---------------------------------------------------------------- matrices (column vector: M @ v)
 def mat_mul(a, b):
     return [[sum(a[i][k] * b[k][j] for k in range(4)) for j in range(4)] for i in range(4)]
 
@@ -256,7 +291,7 @@ def mat_scale(x, y=None, z=None):
 
 
 def mat_rot(axis, ang):
-    """Rotación estándar (igual dirección que Matrix.CreateRotationX/Y/Z de System.Numerics)."""
+    """Standard rotation (same direction as System.Numerics Matrix.CreateRotationX/Y/Z)."""
     c, s = math.cos(ang), math.sin(ang)
     m = mat_identity()
     i, j = {'x': (1, 2), 'y': (2, 0), 'z': (0, 1)}[axis]
@@ -279,11 +314,11 @@ def xform_point(m, p):
 
 
 def normal_matrix(m):
-    """Inversa transpuesta de la parte 3x3 (para normales)."""
+    """Inverse transpose of the 3x3 part (for normals)."""
     a = [row[:3] for row in m[:3]]
     cof = [[(a[(i + 1) % 3][(j + 1) % 3] * a[(i + 2) % 3][(j + 2) % 3] -
              a[(i + 1) % 3][(j + 2) % 3] * a[(i + 2) % 3][(j + 1) % 3]) for j in range(3)] for i in range(3)]
-    return cof   # proporcional a la inversa transpuesta; se normaliza después
+    return cof   # proportional to the inverse transpose; normalized later
 
 
 def xform_normal(nm, n):
@@ -313,7 +348,7 @@ def read_accessor(j, binary, idx):
 
 
 def load_glb(path):
-    """Primitivas en el espacio del modelo (nodos ya aplicados): [(pos, nrm, uv, idx, imagen)]."""
+    """Primitives in model space (nodes already applied): [(pos, nrm, uv, idx, image)]."""
     b = open(path, 'rb').read()
     jlen = struct.unpack_from('<I', b, 12)[0]
     j = json.loads(b[20:20 + jlen])
@@ -351,7 +386,7 @@ def load_glb(path):
         world = mat_mul(parent, local(node))
         if 'mesh' in node:
             if 'skin' in node:
-                raise ValueError(f'{path}: mallas con huesos todavía no soportadas')
+                raise ValueError(f'{path}: skinned meshes are not supported yet')
             nm = normal_matrix(world)
             for p in j['meshes'][node['mesh']]['primitives']:
                 a = p['attributes']
@@ -370,7 +405,7 @@ def load_glb(path):
 
 
 def load_glb_with_materials(j, binary):
-    """Primitivas con los nodos aplicados y el índice de material: [(pos, nrm, uv, idx, material)]."""
+    """Primitives with nodes applied, plus the material index: [(pos, nrm, uv, idx, material)]."""
     def local(node):
         if 'matrix' in node:
             m = node['matrix']
@@ -402,7 +437,7 @@ def load_glb_with_materials(j, binary):
     return prims
 
 
-# ---------------------------------------------------------------- rayos contra brushes
+# ---------------------------------------------------------------- rays against brushes
 def ray_hits_brush(o, d, maxdist, brush):
     tmin, tmax = 0.0, maxdist
     for f in brush:
@@ -423,7 +458,7 @@ def ray_hits_brush(o, d, maxdist, brush):
 
 
 def solid_raycast(solids, origin, direction, dist):
-    """World.SolidRayCast aproximado: rayo (en unidades del mundo) contra los brushes sólidos."""
+    """Approximate World.SolidRayCast: ray (in world units) against the solid brushes."""
     o = mul(origin, 1.0 / SCALE)
     return any(ray_hits_brush(o, direction, dist / SCALE, b) for b in solids)
 
@@ -439,9 +474,9 @@ def brush_bounds(brush):
     return lo, hi
 
 
-# ---------------------------------------------------------------- nivel
+# ---------------------------------------------------------------- level
 class TextureBank:
-    """Asigna índices a texturas y las convierte a .t3x la primera vez que se usan."""
+    """Assigns texture indices and converts textures to .dt the first time they are used."""
 
     def __init__(self, content_textures, romfs, work_dir):
         self.files = content_textures
@@ -460,17 +495,112 @@ class TextureBank:
 
     def _add(self, key, src):
         if key not in self.index:
-            orig, _, _ = convert_texture(src, os.path.join(self.romfs, 'tex', key + '.t3x'), self.work)
+            orig, _, _ = convert_texture(src, os.path.join(self.romfs, 'tex', key + TEX_EXT), self.work)
             self.index[key] = len(self.index)
             self.sizes[key] = orig
         return key
 
 
-DETAIL_GROUP = 0x8000   # pinchos y props: trozos aparte que la 3DS deja de dibujar a cierta distancia
+DETAIL_GROUP = 0x8000   # spikes and props: separate chunks the 3DS stops drawing beyond a certain distance
+
+
+def stripify(idx):
+    """Turns a triangle list into triangle strips with the same winding.
+
+    Returns a list of u16 words: for each strip its vertex count n followed by its n indices.
+    In a strip v0 v1 v2 v3 ..., triangle i is (v_i, v_i+1, v_i+2) for even i and (v_i+1, v_i, v_i+2)
+    for odd i (the PVR flips odd triangles itself when culling)."""
+    tris = [tuple(idx[i:i + 3]) for i in range(0, len(idx) - 2, 3)]
+    tris = [t for t in tris if t[0] != t[1] and t[1] != t[2] and t[0] != t[2]]
+    # directed edge (a, b) -> triangles that contain it, with their third vertex
+    edges = defaultdict(list)
+    for ti, (a, b, c) in enumerate(tris):
+        edges[(a, b)].append((ti, c))
+        edges[(b, c)].append((ti, a))
+        edges[(c, a)].append((ti, b))
+    used = [False] * len(tris)
+
+    def next_tri(p, q, odd):
+        # even position: needs a triangle with edge p->q; odd: q->p (third vertex continues the strip)
+        for ti, r in edges[(q, p) if odd else (p, q)]:
+            if not used[ti]:
+                return ti, r
+        return None
+
+    def grow(start, rot):
+        a, b, c = tris[start]
+        v = [(a, b, c), (b, c, a), (c, a, b)][rot]
+        strip, taken = list(v), [start]
+        used[start] = True
+        while True:
+            # the next triangle has index len(strip) - 2 in the strip
+            n = next_tri(strip[-2], strip[-1], (len(strip) - 2) % 2 == 1)
+            if n is None:
+                break
+            used[n[0]] = True
+            taken.append(n[0])
+            strip.append(n[1])
+        return strip, taken
+
+    # neighbours not yet used: start from the triangles with the fewest (fewer orphans)
+    def free_neighbours(ti):
+        a, b, c = tris[ti]
+        n = 0
+        for e in ((b, a), (c, b), (a, c)):
+            n += sum(1 for tj, _ in edges[e] if not used[tj])
+        return n
+
+    out = []
+    order = sorted(range(len(tris)), key=free_neighbours)
+    for ti in order:
+        if used[ti]:
+            continue
+        best_rot, best_len = 0, -1
+        for rot in range(3):
+            strip, taken = grow(ti, rot)
+            for tj in taken:
+                used[tj] = False
+            if len(strip) > best_len:
+                best_rot, best_len = rot, len(strip)
+        strip, _ = grow(ti, best_rot)   # take the longest one for good
+        out.append(strip)
+    words = []
+    for st in out:
+        words.append(len(st))
+        words += st
+    return words
+
+
+def zigzag(n):
+    """Triangulates a convex polygon 0..n-1 in zigzag order (0, 1, n-1, 2, n-2, ...) instead of a fan:
+    same triangles' winding, but they chain into a single triangle strip."""
+    order, lo, hi = [0, 1], 2, n - 1
+    take_hi = True
+    while len(order) < n:
+        if take_hi:
+            order.append(hi)
+            hi -= 1
+        else:
+            order.append(lo)
+            lo += 1
+        take_hi = not take_hi
+    tris = []
+    for i in range(n - 2):
+        a, b, c = order[i], order[i + 1], order[i + 2]
+        tris += (a, b, c) if i % 2 == 0 else (b, a, c)
+    return tris
+
+
+def iter_strips(words):
+    i = 0
+    while i < len(words):
+        n = words[i]
+        yield words[i + 1:i + 1 + n]
+        i += 1 + n
 
 
 def chunk_key(center, group=0):
-    # group 0 = escenario fijo; 1..N = grupos de FloatingDecoration que suben y bajan
+    # group 0 = static level geometry; 1..N = FloatingDecoration groups that bob up and down
     return (group,) + tuple(int(math.floor(c / CHUNK)) for c in center)
 
 
@@ -481,14 +611,14 @@ def convert_level(content, romfs, map_name, work_dir, bank):
     textures = bank.files
 
     spawn, spawn_angle = (0.0, 0.0, 0.0), 0.0
-    checkpoints = []   # (pos, ángulo), con "Start" primero
+    checkpoints = []   # (pos, angle), with "Start" first
     brushes, solids, props, spikes = [], [], [], []
-    collision_groups = []          # cada grupo = un Solid del original (brush estático o actor sólido)
-    volumes = []                   # (tipo, min, max, extra): 0 muerte, 1 pinchos (extra = dirección), 2 cámara fija (extra = punto), 3 empuje de prop (extra = radio, altura)
-    # Map.FindTargetEntity ignora los nombres vacíos (hay fresas con targetname "")
+    collision_groups = []          # each group = one Solid in the original (static brush or solid actor)
+    volumes = []                   # (type, min, max, extra): 0 death, 1 spikes (extra = direction), 2 fixed camera (extra = point), 3 prop pushout (extra = radius, height)
+    # Map.FindTargetEntity ignores empty names (some strawberries have targetname "")
     targets = {e['props']['targetname']: e for e in entities if e['props'].get('targetname')}
     floating, strawberries, dynamic, objects, cars = [], [], [], [], []
-    raw_collision = []   # (triángulos locales, actor): colisiones que vienen de modelos (IntroCar)
+    raw_collision = []   # (local triangles, actor): collision that comes from models (IntroCar)
     group_names = {e['props'].get('_tb_id'): e['props'].get('_tb_name', '') for e in entities
                    if e['props'].get('classname') == 'func_group'}
     for ent in entities:
@@ -531,7 +661,7 @@ def convert_level(content, romfs, map_name, work_dir, bank):
                 solids.extend(ent['brushes'])
                 collision_groups.extend(([b], -1, (0.0, 0.0, 0.0)) for b in ent['brushes'])
 
-    # Map.cs: las FloatingDecoration se mezclan al azar y se reparten en grupos de count/4
+    # Map.cs: FloatingDecorations are shuffled and split into groups of count/4
     brush_group = {}
     random.Random(64).shuffle(floating)
     per_group = max(1, len(floating) // 4)
@@ -542,7 +672,7 @@ def convert_level(content, romfs, map_name, work_dir, bank):
             for b in ent['brushes']:
                 brush_group[id(b)] = num_float_groups
 
-    # chunks[clave][textura] = [(vértices, índices)], vértice = (pos, (u, t), normal)
+    # chunks[key][texture] = [(vertices, indices)], vertex = (pos, (u, t), normal)
     chunks = defaultdict(lambda: defaultdict(list))
     missing = set()
     stats = defaultdict(int)
@@ -573,11 +703,10 @@ def convert_level(content, romfs, map_name, work_dir, bank):
                 u = (dot(p, ru) + face['xshift']) / w
                 v = (dot(p, rv) + face['yshift']) / h
                 out.append((mul(p, SCALE), (u, 1.0 - v), face['n']))
-            fan = [k for i in range(len(out) - 2) for k in (0, i + 1, i + 2)]
-            chunks[key][tex].append((out, fan))
-            stats['caras de brushes'] += 1
+            chunks[key][tex].append((out, zigzag(len(out))))
+            stats['brush faces'] += 1
 
-    # ---- sólidos dinámicos: malla relativa al centro (Map.GenerateSolid: Position = centro de los límites)
+    # ---- dynamic solids: mesh relative to the center (Map.GenerateSolid: Position = center of the bounds)
     dynamic_info = []
     for k, ent in enumerate(dynamic):
         pr = ent['props']
@@ -609,8 +738,7 @@ def convert_level(content, romfs, map_name, work_dir, bank):
                     u = (dot(p, ru) + face['xshift']) / w
                     v = (dot(p, rv) + face['yshift']) / h
                     out.append((sub(mul(p, SCALE), center), (u, 1.0 - v), face['n']))
-                fan = [k2 for i in range(len(out) - 2) for k2 in (0, i + 1, i + 2)]
-                chunks[key][tex].append((out, fan))
+                chunks[key][tex].append((out, zigzag(len(out))))
         collision_groups.append((ent['brushes'], k, center))
         tgt = targets.get(pr.get('target', ''))
         end = tuple(float(x) * SCALE for x in tgt['props'].get('origin', '0 0 0').split()) if tgt else center
@@ -622,9 +750,9 @@ def convert_level(content, romfs, map_name, work_dir, bank):
         if int(float(pr.get('startOn', 1))) != 0: flags |= 16
         group = group_names.get(pr.get('_tb_group'), '')
         dynamic_info.append((DYNAMIC_CLASSES[pr['classname']], center, end, flags, group))
-        stats['sólidos dinámicos'] += 1
+        stats['dynamic solids'] += 1
 
-    # ---- modelos colocados en el mundo
+    # ---- models placed in the world
     model_cache = {}
 
     def model(name):
@@ -640,7 +768,7 @@ def convert_level(content, romfs, map_name, work_dir, bank):
             tex = bank.by_bytes(image)
             idx = list(idx)
             if drop_bottom:
-                # la cara de abajo del pincho queda contra la pared: nunca se ve
+                # the spike's bottom face sits against the wall: it is never visible
                 keep = []
                 for i in range(0, len(idx), 3):
                     a, b, c_ = (pos[k] for k in idx[i:i + 3])
@@ -654,7 +782,7 @@ def convert_level(content, romfs, map_name, work_dir, bank):
             vs = [(wp[i], (uv[k][0], 1.0 - uv[k][1]), wn[i]) for i, k in enumerate(used)]
             chunks[key][tex].append((vs, [remap[k] for k in idx]))
 
-    # StaticProp: v * Nodo * RotX(90°) * Escala(0.2) * RotZ(ángulo) * Traslación
+    # StaticProp: v * Node * RotX(90°) * Scale(0.2) * RotZ(angle) * Translation
     for pr in props:
         name = os.path.splitext(os.path.basename(pr.get('model', '')))[0]
         if not os.path.exists(os.path.join(content, 'Models', name + '.glb')):
@@ -662,13 +790,13 @@ def convert_level(content, romfs, map_name, work_dir, bank):
             continue
         pos = tuple(float(x) * SCALE for x in pr.get('origin', '0 0 0').split())
         ang = math.radians(float(pr.get('angle', 0)))
-        # StaticProp: IHavePushout con radio y altura de la entidad (por defecto 6 y 10)
+        # StaticProp: IHavePushout with the entity's radius and height (default 6 and 10)
         volumes.append((3, pos, pos, (float(pr.get('radius', 6)), float(pr.get('height', 10)), 0.0), -1))
         m = mat_mul(mat_translate(*pos), mat_mul(mat_rot('z', ang), mat_mul(mat_scale(SCALE), mat_rot('x', math.pi / 2))))
         place(model(name), m, chunk_key(pos, DETAIL_GROUP))
         stats['props'] += 1
 
-    # SpikeBlock (SpikeBlock.Added): rejilla de "spike" sobre la cara del bloque
+    # SpikeBlock (SpikeBlock.Added): grid of "spike" models over the block face
     step = 6.4
     for brush in spikes:
         lo, hi = brush_bounds(brush)
@@ -687,7 +815,7 @@ def convert_level(content, romfs, map_name, work_dir, bank):
         height = math.sqrt(dot(tuple(a * b for a, b in zip(vert, size)), tuple(a * b for a, b in zip(vert, size))))
         cols = max(1, round(width / step))
         rows = max(1, round(height / step))
-        # Attacher.Added: rayo desde el borde del bloque hacia la pared; si toca un sólido dinámico, viaja con él
+        # Attacher.Added: ray from the block edge toward the wall; if it hits a dynamic solid, it moves with it
         attach = -1
         normal = mul(fwd, -1)
         origin = sub(center, mul(tuple(a * b for a, b in zip(size, fwd)), 0.5))
@@ -696,8 +824,8 @@ def convert_level(content, romfs, map_name, work_dir, bank):
                 attach = k
                 break
         volumes.append((1, lo, hi, fwd, attach))
-        # trozo por dirección (0x8001..0x8006 = +x,-x,+y,-y,+z,-z): la 3DS descarta los pinchos
-        # que apuntan al lado contrario de la cámara (quedan detrás de su propia pared)
+        # one chunk per direction (0x8001..0x8006 = +x,-x,+y,-y,+z,-z): the 3DS culls spikes
+        # pointing away from the camera (they are behind their own wall)
         dircode = [(1, 0, 0), (-1, 0, 0), (0, 1, 0), (0, -1, 0), (0, 0, 1), (0, 0, -1)].index(tuple(int(v) for v in fwd))
         key = chunk_key(center, DETAIL_GROUP + 1 + dircode) if attach < 0 else (0x10000 + attach, 0, 0, 0)
         shift = (0.0, 0.0, 0.0) if attach < 0 else dynamic_info[attach][1]
@@ -708,9 +836,9 @@ def convert_level(content, romfs, map_name, work_dir, bank):
                 t = sub(add(center, off), shift)
                 m = mat_mul(mat_translate(*t), mat_mul(rot, mat_scale(2.5)))
                 place(model('spike'), m, key, drop_bottom=True)
-                stats['pinchos'] += 1
+                stats['spikes'] += 1
 
-    # ---- IntroCar: carrocería que se hunde (sólido dinámico), ruedas fijas y colisión de car_collider
+    # ---- IntroCar: car body that sinks (dynamic solid), fixed wheels and car_collider collision
     for pr in cars:
         k = len(dynamic_info)
         pos = tuple(float(x) * SCALE for x in pr.get('origin', '0 0 0').split())
@@ -726,18 +854,19 @@ def convert_level(content, romfs, map_name, work_dir, bank):
             for i in range(0, len(cidx), 3):
                 tris.append((w[cidx[i]], w[cidx[i + 1]], w[cidx[i + 2]]))
         raw_collision.append((tris, k))
-        dynamic_info.append((9, pos, pos, 8, ''))   # bandera 8 = Transparent (la cámara lo ignora)
-        stats['coches'] += 1
+        dynamic_info.append((9, pos, pos, 8, ''))   # flag 8 = Transparent (ignored by the camera)
+        stats['cars'] += 1
 
-    # ---- vértices e índices por trozo
+    # ---- vertices and indices per chunk
     verts, indices, chunk_recs, part_recs = bytearray(), [], [], []
-    nverts = tris_total = 0
+    nverts = tris_total = strips_total = 0
     for key in sorted(chunks):
         vstart, pstart = nverts, len(part_recs)
         lo, hi = [1e30] * 3, [-1e30] * 3
         local = 0
         for tex, entries in sorted(chunks[key].items(), key=lambda kv: bank.index[kv[0]]):
             istart = len(indices)
+            part_tris = []
             for vs, idx in entries:
                 base = local
                 for p, (u, t), n in vs:
@@ -747,16 +876,19 @@ def convert_level(content, romfs, map_name, work_dir, bank):
                     nb = [max(-127, min(127, round(c * 127))) for c in n]
                     verts += struct.pack('<5f4b', p[0], p[1], p[2], u, t, nb[0], nb[1], nb[2], 0)
                     local += 1
-                indices += [base + k for k in idx]
+                part_tris += [base + k for k in idx]
                 tris_total += len(idx) // 3
+            words = stripify(part_tris)
+            strips_total += sum(1 for _ in iter_strips(words))
+            indices += words
             part_recs.append((bank.index[tex], istart, len(indices) - istart))
         if local > 65535:
-            raise ValueError(f'Trozo {key} con {local} vértices: bajar CHUNK')
+            raise ValueError(f'Chunk {key} has {local} vertices: lower CHUNK')
         nverts += local
         chunk_recs.append((lo, hi, vstart, local, pstart, len(part_recs) - pstart, key[0]))
 
     if len(indices) % 2:
-        indices.append(0)   # alinea a 4 bytes
+        indices.append(0)   # align to 4 bytes
 
     out = bytearray()
     names = sorted(bank.index, key=bank.index.get)
@@ -771,7 +903,7 @@ def convert_level(content, romfs, map_name, work_dir, bank):
     snow_amount = float(world.get('snowAmount', 1))
     snow_dir = tuple(float(x) for x in world.get('snowDirection', '0 0 -1').split())
     out += struct.pack('<4f', snow_amount, *snow_dir)
-    # música y ambiente del mapa (worldspawn)
+    # map music and ambience (worldspawn)
     out += world.get('music', '').encode()[:31].ljust(32, b'\0')
     out += world.get('ambience', '').encode()[:31].ljust(32, b'\0')
     for n in names:
@@ -783,7 +915,7 @@ def convert_level(content, romfs, map_name, work_dir, bank):
     out += verts
     out += struct.pack(f'<{len(indices)}H', *indices)
 
-    # ---- colisión (Map.GenerateSolid): caras sin texturas "__*" ni TB_empty
+    # ---- collision (Map.GenerateSolid): faces without "__*" or TB_empty textures
     col_solids, col_verts, col_faces = [], [], []
     for group, actor, gcenter in collision_groups:
         vstart, fstart = len(col_verts), len(col_faces)
@@ -798,13 +930,13 @@ def convert_level(content, romfs, map_name, work_dir, bank):
                 last = None
                 for p in poly:
                     w = sub(mul(p, SCALE), gcenter)
-                    # salta vértices consecutivos demasiado cercanos (como el original)
+                    # skip consecutive vertices that are too close together (like the original)
                     if last is None or dot(sub(last, w), sub(last, w)) > 1:
                         col_verts.append(w)
                         last = w
                 if len(col_verts) > fv:
                     n = face['n']
-                    d = -(face['d'] * SCALE - dot(n, gcenter))   # System.Numerics: dot(n, p) + D = 0 (en local)
+                    d = -(face['d'] * SCALE - dot(n, gcenter))   # System.Numerics: dot(n, p) + D = 0 (in local space)
                     col_faces.append((n, d, fv, len(col_verts) - fv))
         if len(col_verts) == vstart:
             continue
@@ -837,10 +969,10 @@ def convert_level(content, romfs, map_name, work_dir, bank):
     for kind, lo, hi, extra, attach in volumes:
         out += struct.pack('<I9fi', kind, *lo, *hi, *extra, attach)
 
-    # ---- actores: (tipo, posición, ángulo, banderas, sólido dinámico al que van pegados, texto)
-    #   1 fresa (banderas: 1 bloqueada, 2 sin sonido; texto = grupo que la desbloquea)
-    #   2 resorte, 3 cristal (bandera 1 = doble), 4 pluma, 6 abuela, 7 Theo, 8 Badeline, 9 letrero (texto = diálogo)
-    #   10 cassette (texto = mapa), 11 moneda; extra = destino de la burbuja de la fresa (bandera 4)
+    # ---- actors: (type, position, angle, flags, dynamic solid they are attached to, text)
+    #   1 strawberry (flags: 1 locked, 2 silent; text = group that unlocks it)
+    #   2 spring, 3 crystal (flag 1 = double), 4 feather, 6 granny, 7 Theo, 8 Badeline, 9 signpost (text = dialog)
+    #   10 cassette (text = map), 11 coin; extra = destination of the strawberry's bubble (flag 4)
     kinds = {'Spring': 2, 'Refill': 3, 'Feather': 4, 'Granny': 6, 'Theo': 7, 'Badeline': 8, 'SignPost': 9,
              'Cassette': 10, 'Coin': 11}
     records = []
@@ -858,7 +990,7 @@ def convert_level(content, romfs, map_name, work_dir, bank):
         pos = tuple(float(x) * SCALE for x in pr.get('origin', '0 0 0').split())
         attach = -1
         if cls == 'Spring':
-            # Attacher.Added: rayo de 5 hacia abajo desde un poco arriba
+            # Attacher.Added: 5-unit ray downward from slightly above
             o = mul(add(pos, (0.0, 0.0, 1.0)), 1.0 / SCALE)
             for k, ent in enumerate(dynamic):
                 if any(ray_hits_brush(o, (0.0, 0.0, -1.0), 5 / SCALE, b) for b in ent['brushes']):
@@ -872,17 +1004,17 @@ def convert_level(content, romfs, map_name, work_dir, bank):
         pos = tuple(float(x) * SCALE for x in pr.get('origin', '0 0 0').split())
         out += struct.pack('<I4fIi3f', kind, *pos, float(pr.get('angle', 0)), flags, attach, *extra)
         out += text.encode()[:31].ljust(32, b'\0')
-    stats['objetos'] = len(objects)
-    stats['fresas'] = len(strawberries)
+    stats['objects'] = len(objects)
+    stats['strawberries'] = len(strawberries)
 
-    # ---- sólidos dinámicos: (tipo, centro, destino, banderas, grupo)
+    # ---- dynamic solids: (type, center, target, flags, group)
     out += struct.pack('<I', len(dynamic_info))
     for kind, center, end, flags, group in dynamic_info:
         out += struct.pack('<I3f3fI', kind, *center, *end, flags) + group.encode()[:31].ljust(32, b'\0')
-    stats['grupos flotantes'] = num_float_groups
-    stats['sólidos de colisión'] = len(col_solids)
-    stats['caras de colisión'] = len(col_faces)
-    stats['volúmenes'] = len(volumes)
+    stats['floating groups'] = num_float_groups
+    stats['collision solids'] = len(col_solids)
+    stats['collision faces'] = len(col_faces)
+    stats['volumes'] = len(volumes)
     os.makedirs(os.path.join(romfs, 'levels'), exist_ok=True)
     with open(os.path.join(romfs, 'levels', map_name + '.lvl'), 'wb') as f:
         f.write(out)
@@ -893,16 +1025,17 @@ def convert_level(content, romfs, map_name, work_dir, bank):
         convert_skybox(textures[k], os.path.join(romfs, 'tex'), 'sky_' + k.split('/')[-1], work_dir)
 
     print(f'{map_name}: {len(brushes)} brushes, ' + ', '.join(f'{v} {k}' for k, v in stats.items()) +
-          f'; {tris_total} triángulos, {nverts} vértices, {len(chunk_recs)} trozos, {len(part_recs)} partes, '
-          f'{len(names)} texturas, {len(out) / 1024:.0f} KB')
-    print(f'  inicio en {tuple(round(c, 1) for c in spawn)}, ángulo {spawn_angle}, {len(checkpoints)} checkpoints, '
-          f'skybox {sky} ({len(sky_layers)} capas)')
+          f'; {tris_total} triangles in {strips_total} strips ({len(indices)} index words), {nverts} vertices, '
+          f'{len(chunk_recs)} chunks, {len(part_recs)} parts, '
+          f'{len(names)} textures, {len(out) / 1024:.0f} KB')
+    print(f'  spawn at {tuple(round(c, 1) for c in spawn)}, angle {spawn_angle}, {len(checkpoints)} checkpoints, '
+          f'skybox {sky} ({len(sky_layers)} layers)')
     if missing:
-        print('  no encontrados (se omiten):', ', '.join(sorted(missing)))
+        print('  not found (skipped):', ', '.join(sorted(missing)))
 
 
 def convert_dialog(content, romfs, work_dir):
-    """Language.Dialog (inglés) a romfs:/dialog.txt y los retratos de Content/Faces a texturas face_*."""
+    """Language.Dialog (English) to romfs:/dialog.txt, and the Content/Faces portraits to face_* textures."""
     data = json.load(open(os.path.join(content, 'Text', 'English.json'), encoding='utf-8-sig'))
     with open(os.path.join(romfs, 'dialog.txt'), 'w', encoding='utf-8') as f:
         for key, lines in data['Dialog'].items():
@@ -917,18 +1050,18 @@ def convert_dialog(content, romfs, work_dir):
                 continue
             rel = os.path.relpath(os.path.join(d, fn[:-4]), faces_root).replace(os.sep, '/')
             img = Image.open(os.path.join(d, fn)).convert('RGBA').resize((128, 128), Image.BOX)
-            write_t3x(img, os.path.join(romfs, 'tex', 'face_' + rel.replace('/', '_') + '.t3x'), work_dir, mipmaps=False)
+            write_t3x(img, os.path.join(romfs, 'tex', 'face_' + rel.replace('/', '_') + TEX_EXT), work_dir, mipmaps=False)
             count += 1
-    print(f'diálogos: {len(data["Dialog"])} conversaciones, {count} retratos')
+    print(f'dialog: {len(data["Dialog"])} conversations, {count} portraits')
 
 
 def convert_font(content, romfs, work_dir, size=12, chars='0123456789x', name='font_digits'):
-    """Glifos de Renogare (UI.Text) en filas: textura <name> + métricas en romfs:/<name>.bin."""
+    """Renogare glyphs (UI.Text) in rows: texture <name> + metrics in romfs:/<name>.bin."""
     from PIL import ImageDraw, ImageFont
     font = ImageFont.truetype(os.path.join(content, 'Fonts', 'Renogare.otf'), size)
     ascent, descent = font.getmetrics()
     height = ascent + descent
-    row_h = height + 4          # espacio para el contorno (2 px abajo)
+    row_h = height + 4          # room for the outline (2 px below)
     width = 256 if len(chars) > 16 else 128
     glyphs, x, y = [], 1, 0
     for ch in chars:
@@ -943,8 +1076,8 @@ def convert_font(content, romfs, work_dir, size=12, chars='0123456789x', name='f
     for ch, gx, gy, w, l, adv in glyphs:
         if ch.strip():
             d.text((gx - l, gy + 1), ch, font=font, fill=(255, 255, 255, 255))
-    write_t3x(img, os.path.join(romfs, 'tex', name + '.t3x'), work_dir, mipmaps=False)
-    # contorno de UI.Text ya dibujado (desplazamientos x -1..1, y -1..2): una sola pasada en la 3DS
+    write_t3x(img, os.path.join(romfs, 'tex', name + TEX_EXT), work_dir, mipmaps=False)
+    # UI.Text outline baked in (offsets x -1..1, y -1..2): a single pass on the 3DS
     from PIL import ImageChops
     alpha = img.getchannel('A')
     outline = Image.new('L', img.size, 0)
@@ -953,8 +1086,8 @@ def convert_font(content, romfs, work_dir, size=12, chars='0123456789x', name='f
             outline = ImageChops.lighter(outline, ImageChops.offset(alpha, dx, dy))
     shadow = Image.new('RGBA', img.size, (0, 0, 0, 0))
     shadow.putalpha(outline)
-    write_t3x(shadow, os.path.join(romfs, 'tex', name + '_outline.t3x'), work_dir, mipmaps=False)
-    # cabecera: cantidad, ancho, alto, alto de línea; glifo: código, x, y, ancho, avance
+    write_t3x(shadow, os.path.join(romfs, 'tex', name + '_outline' + TEX_EXT), work_dir, mipmaps=False)
+    # header: count, width, height, line height; glyph: code, x, y, width, advance
     out = struct.pack('<4I', len(glyphs), img.width, img.height, row_h)
     for ch, gx, gy, w, l, adv in glyphs:
         out += struct.pack('<I4f', ord(ch), gx, gy, w, adv)
@@ -972,11 +1105,11 @@ def main():
     sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
     import skinned
     bank = TextureBank(find_textures(content), romfs, work)
-    # el nivel 1 y sus 10 niveles extra (cassettes)
+    # level 1 and its 10 extra levels (cassettes)
     maps = [map_name] if len(sys.argv) > 3 else ['1'] + ['1-%d' % i for i in range(1, 11)]
     for m in maps:
         convert_level(content, romfs, m, work, bank)
-    # las texturas de los modelos van después de las del nivel (el nivel guarda sus índices)
+    # model textures go after the level's (the level stores their indices)
     skinned.convert_skinned(content, 'player', bank, romfs)
     for name in ('strawberry', 'spring_board', 'refill_gem', 'refill_gem_double', 'feather', 'flag_on', 'flag_off',
                  'granny', 'theo', 'badeline', 'sign', 'logo', 'tape_1', 'tape_2', 'coin'):
@@ -985,7 +1118,7 @@ def main():
                  'particle-star', 'interact', 'bubble', 'dust_0', 'dust_1', 'dust_2', 'dust_3', 'dust_4',
                  'shard_0', 'shard_1', 'shard_2', 'wood_shard_0', 'wood_shard_1', 'wood_shard_2'):
         bank._add('spr_' + name, os.path.join(content, 'Sprites', name + '.png'))
-    # pantalla de título y mapa (Titlescreen.cs / Overworld.cs)
+    # title screen and map (Titlescreen.cs / Overworld.cs)
     ui = {
         'ui_overlay': ('Textures', 'Overworld/overlay'), 'ui_vignette': ('Textures', 'Overworld/vignette'),
         'ui_complete': ('Textures', 'Overworld/strawberry'), 'ui_postcard': ('Textures', 'Postcards/ForsakenCity'),
@@ -995,12 +1128,12 @@ def main():
     for key, (folder, rel) in ui.items():
         src = os.path.join(content, folder, rel + '.png')
         img = Image.open(src).convert('RGBA')
-        # a potencia de 2 (se estira; al dibujar se usa el aspecto original)
+        # to a power of 2 (stretched; the original aspect ratio is used when drawing)
         w = 512 if img.width > 256 else pot(img.width)
         h = 512 if img.height > 256 else pot(img.height)
         if key in ('ui_overlay', 'ui_vignette'):
             w, h = 512, 256
-        write_t3x(img.resize((w, h), Image.BOX), os.path.join(romfs, 'tex', key + '.t3x'), work, mipmaps=False)
+        write_t3x(img.resize((w, h), Image.BOX), os.path.join(romfs, 'tex', key + TEX_EXT), work, mipmaps=False)
         with open(os.path.join(romfs, 'tex', key + '.size'), 'w') as f:
             f.write(f'{img.width} {img.height}\n')
     convert_font(content, romfs, work)

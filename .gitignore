@@ -1,23 +1,31 @@
-# salidas de compilación
+# build output
 build/
-*.3dsx
+*.o
+*.d
 *.elf
-*.smdh
-*.cia
 *.lst
 *.map
 
-# contenido convertido del juego (se genera con ./build.sh convert desde tu copia)
-romfs/
+# 3DS
+*.3dsx
+*.smdh
+*.cia
 
-# dependencias externas (Celeste64 original, makerom, bannertool)
+# Dreamcast disc images (tools/build_dc.sh, bench_dc.sh, autoplay_dc.sh)
+*.cdi
+
+# converted game content: generated from your own copy (./build.sh convert / tools/build_dc.sh convert)
+romfs/
+cd_root/
+
+# external dependencies (the original Celeste64, makerom, bannertool)
 ext/
 
-# entorno de Python
+# Python environment
 tools/.venv/
 __pycache__/
 
 .DS_Store
 
-# volcados de Luma3DS
+# Luma3DS dumps
 dumps/

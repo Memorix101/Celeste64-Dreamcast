@@ -1,18 +1,17 @@
-// Controles del original (Controls.cs + ControlsConfig.cs) sobre los botones de la 3DS.
-//   Jump  = B, X   (South, North)
-//   Dash  = Y, A   (West, East)
-//   Move  = Circle Pad (zona muerta 0.35)
-//   Old 3DS: Climb = L, R (hombros)   Camera = D-pad
-//   New 3DS: Climb = ZL, ZR (gatillos) Camera = C-Stick, L/R giran, D-pad también
-//            (el original usa el stick derecho para la cámara y gatillos/hombros para escalar)
-//   Confirm = A, Cancel = B (filtro Nintendo del original)
+// The original's controls (Controls.cs + ControlsConfig.cs) on the Dreamcast controller.
+//   Jump   = A, Y   (South, North)
+//   Dash   = X, B   (West, East)
+//   Move   = analog stick (dead zone 0.35)
+//   Climb  = L / R triggers
+//   Camera = D-pad (the controller has no second stick)
+//   Confirm = A, Cancel = B
 #pragma once
-#include <3ds.h>
+#include "platform.h"
 #include "math3d.h"
 
 struct VirtualAction
 {
-	float buffer = 0;      // segundos que dura un "Pressed" sin consumir
+	float buffer = 0;      // seconds a "Pressed" lasts if not consumed
 	bool down = false;
 	float tPressed = 0;
 
@@ -23,14 +22,24 @@ struct VirtualAction
 
 namespace Controls
 {
-	extern Vec2 Move;       // convención Foster: Y positivo = abajo
+	extern Vec2 Move;       // Foster convention: positive Y = down
 	extern Vec2 Camera;
 	extern VirtualAction Jump, Dash, Climb, Confirm, Cancel;
 
-	// una vez por cuadro dibujado
+	// once per rendered frame
 	void Sample();
-	bool NewLayout();     // New 3DS: C-Stick, ZL/ZR
-	u32 ClimbMask();
-	// al final de cada paso lógico de 1/60 s
+	// at the end of each 1/60 s logic step
 	void Step(float delta);
+
+	// from the last Sample(): buttons that were just pressed (menus)
+	bool StartPressed();
+	bool MenuUp();
+	bool MenuDown();
+	bool MenuLeft();
+	bool MenuRight();
+#ifdef AUTOPLAY
+	extern u32 AutoButtons;   // test build: buttons held by the script (CONT_*)
+#endif
+	// raw controller state (debug overlay)
+	void RawState(u32& buttons, int& joyx, int& joyy, int& ltrig, int& rtrig, bool& connected);
 }

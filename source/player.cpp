@@ -1,5 +1,5 @@
-// Traducción línea a línea de Player.cs (solo los estados de movimiento).
-// Las referencias "(original: ...)" apuntan a la región equivalente del C#.
+// Line-by-line translation of Player.cs (movement states only).
+// "(original: ...)" references point to the equivalent region in the C#.
 #include "player.h"
 #include "input.h"
 #include "cutscene.h"
@@ -15,7 +15,7 @@ namespace Game
 	GameCamera Camera;
 }
 
-// se conservan entre reapariciones (original: storedCameraForward / storedCameraDistance)
+// kept across respawns (original: storedCameraForward / storedCameraDistance)
 static Vec3 storedCameraForward = Vec3(0, 1, 0);
 static float storedCameraDistance = 0.5f;
 
@@ -40,7 +40,7 @@ static Vec3 rotateAround(Vec3 v, Vec3 axis, float angle)
 	return v * c + Cross(axis, v) * s + axis * (Dot(axis, v) * (1 - c));
 }
 
-// ---------------------------------------------------------------- inicio
+// ---------------------------------------------------------------- startup
 void Player::Init(SkinnedModel* model, Vec3 position, Vec2 facing, bool respawned, bool reveal, ::Cassette* resumeCassette)
 {
 	Model = model;
@@ -69,7 +69,7 @@ void Player::Init(SkinnedModel* model, Vec3 position, Vec2 facing, bool respawne
 		SetState(State::Normal);
 	if (resumeCassette)
 	{
-		// el mundo principal "sigue" después del nivel extra: termina la rutina del cassette
+		// the main world "resumes" after the extra level: finish the cassette routine
 		cameraTargetForward = storedCameraForward;
 		cameraTargetDistance = storedCameraDistance;
 		EnterCassette(resumeCassette);
@@ -83,7 +83,7 @@ void Player::Init(SkinnedModel* model, Vec3 position, Vec2 facing, bool respawne
 		Vec3 orig, target;
 		bool snap;
 		GetCameraTarget(orig, target, snap);
-		// (original: igual que en Added(), con los nombres cruzados: la cámara arranca en el punto de mira)
+		// (original: same as in Added(), with the names swapped: the camera starts at the look-at point)
 		Game::Camera.LookAt = target;
 		Game::Camera.Position = orig;
 	}
@@ -109,7 +109,7 @@ const char* Player::StateName() const
 	}
 }
 
-// ---------------------------------------------------------------- máquina de estados
+// ---------------------------------------------------------------- state machine
 void Player::SetState(State s)
 {
 	State prev = state;
@@ -131,7 +131,7 @@ void Player::Enter(State s)
 		case State::Feather: StFeatherEnter(); break;
 		case State::StrawbReveal: routineTimer = 0; routineStage = 0; break;
 		case State::Bubble:
-			// StBubbleRoutine: espera .2, viaja en curva a 220 u/s, espera .2
+			// StBubbleRoutine: wait .2, travel along a curve at 220 u/s, wait .2
 			bubbleFrom = Position;
 			routineTimer = 0;
 			routineStage = 0;
@@ -253,7 +253,7 @@ void Player::StateUpdate()
 			break;
 		}
 		case State::Cassette:
-			// StCassetteRoutine: 1 s y entra al nivel extra (o sale de él); al volver, 1 s más y sale
+			// StCassetteRoutine: 1 s, then enter the extra level (or leave it); on return, 1 more s and exit
 			routineTimer += dt;
 			if (routineStage == 0 && routineTimer >= 1.0f)
 			{
@@ -296,14 +296,14 @@ void Player::Update()
 {
 	if (state != State::Respawn && state != State::Dead && state != State::StrawbReveal && state != State::Cassette)
 	{
-		// rotar cámara
+		// rotate camera
 		{
 			float rot = Vec2(cameraTargetForward.x, cameraTargetForward.y).Angle();
 			bool invertX = Save.invertCamera == 1 || Save.invertCamera == 3;
 			rot -= Controls::Camera.x * dt * 4 * (invertX ? -1 : 1);
 			cameraTargetForward = Vec3(Calc::AngleToVector(rot), 0);
 		}
-		// acercar / alejar
+		// zoom in / out
 		if (Controls::Camera.y != 0)
 		{
 			bool invertY = Save.invertCamera == 2 || Save.invertCamera == 3;
@@ -325,7 +325,7 @@ void Player::Update()
 		return;
 	}
 
-	// plano de muerte, bloques de muerte y pinchos (no dentro de la burbuja)
+	// death plane, death blocks and spikes (not inside the bubble)
 	if (!InBubble() && (Position.z < World::DeathPlane ||
 		World::OverlapsVolume(VolumeKind::Death, SolidWaistTestPos()) ||
 		World::OverlapsVolume(VolumeKind::Spike, SolidWaistTestPos(), spikeBlockCheck, &velocity)))
@@ -334,14 +334,14 @@ void Player::Update()
 		return;
 	}
 
-	// entrar a una cinemática
+	// enter a cutscene
 	if (Cutscenes::Active())
 	{
 		SetState(State::Cutscene);
 		return;
 	}
 
-	// temporizadores
+	// timers
 	if (tCoyote > 0) tCoyote -= dt;
 	if (tHoldJump > 0) tHoldJump -= dt;
 	if (tDashCooldown > 0) tDashCooldown -= dt;
@@ -355,7 +355,7 @@ void Player::Update()
 	previousVelocity = velocity;
 	StateUpdate();
 
-	// empuje de personajes (NPC: IHavePushout)
+	// pushout from characters (NPC: IHavePushout)
 	for (const Npc& n : Cutscenes::npcs)
 	{
 		if (!n.model || n.pushoutRadius <= 0 || n.pushoutHeight <= 0) continue;
@@ -365,7 +365,7 @@ void Player::Update()
 		SweepTestMove(Vec3(diff.Normalized() * (n.pushoutRadius - diff.Length()), 0), false);
 	}
 
-	// empuje de props (IHavePushout)
+	// pushout from props (IHavePushout)
 	for (const Volume& v : World::volumes)
 	{
 		if (v.kind != VolumeKind::Pushout) continue;
@@ -380,14 +380,14 @@ void Player::Update()
 		SweepTestMove(Vec3(normal * pushout, 0), false);
 	}
 
-	// movimiento
+	// movement
 	if (!InBubble())
 	{
 		SweepTestMove(velocity * dt, tNoMove <= 0);
 		Popout(false);
 	}
 
-	// recogibles (IPickup): fresas, resortes, cristales, plumas y banderas
+	// pickups (IPickup): strawberries, springs, crystals, feathers and flags
 	if (IsAbleToPickup())
 		Actors::Pickups(*this);
 }
@@ -395,7 +395,7 @@ void Player::Update()
 // ---------------------------------------------------------------- LateUpdate
 void Player::LateUpdate()
 {
-	// suelo
+	// ground
 	{
 		bool prevOnGround = onGround;
 		Vec3 pushout, normal;
@@ -441,7 +441,7 @@ void Player::LateUpdate()
 		}
 	}
 
-	// origen de la cámara
+	// camera origin
 	{
 		float ZPad = state == State::Climbing ? 0 : 8;
 		cameraOriginPos.x = Position.x;
@@ -457,7 +457,7 @@ void Player::LateUpdate()
 			cameraOriginPos.z += (targetZ - cameraOriginPos.z) * (1 - powf(.001f, dt));
 	}
 
-	// posición de la cámara
+	// camera position
 	{
 		Vec3 lookAt, cameraPos;
 		bool snap;
@@ -474,7 +474,7 @@ void Player::LateUpdate()
 		Game::Camera.FOVMultiplier = Calc::Approach(Game::Camera.FOVMultiplier, targetFOV, dt / 4);
 	}
 
-	// modelo
+	// model
 	{
 		Calc::ApproachRef(ModelScale.x, 1, dt / .8f);
 		Calc::ApproachRef(ModelScale.y, 1, dt / .8f);
@@ -496,12 +496,12 @@ void Player::LateUpdate()
 		}
 	}
 
-	// estelas
+	// trails
 	for (auto& t : trails)
 		if (t.percent < 1)
 			t.percent += dt / 0.5f;
 
-	// pelo: sale del hueso "Head" (Head.ModelMatrix * BaseTranslation * Model.Transform * Matrix)
+	// hair: comes out of the "Head" bone (Head.ModelMatrix * BaseTranslation * Model.Transform * Matrix)
 	{
 		static int head = -2;
 		if (head == -2) head = Model->Data->JointIndex("Head");
@@ -518,11 +518,11 @@ void Player::LateUpdate()
 
 Mat4 Player::ModelMatrix() const
 {
-	// v * piel * BaseTranslation(RotX 90°) * Model.Transform * Actor.Matrix
+	// v * skin * BaseTranslation(RotX 90°) * Model.Transform * Actor.Matrix
 	return Mat4::Translate(Position) * Mat4::RotateZ(Facing.Angle() + PI / 2) * Model->Transform * Mat4::RotateX(PI / 2);
 }
 
-// ---------------------------------------------------------------- cámara (original: GetCameraTarget)
+// ---------------------------------------------------------------- camera (original: GetCameraTarget)
 void Player::GetCameraTarget(Vec3& cameraLookAt, Vec3& cameraPosition, bool& snapRequested)
 {
 	snapRequested = false;
@@ -562,7 +562,7 @@ void Player::GetCameraTarget(Vec3& cameraLookAt, Vec3& cameraPosition, bool& sna
 	}
 }
 
-// ---------------------------------------------------------------- utilidades (original: Various Methods)
+// ---------------------------------------------------------------- utilities (original: Various Methods)
 Vec2 Player::RelativeMoveInput()
 {
 	if (Controls::Move == Vec2())
@@ -636,7 +636,7 @@ bool Player::Popout(bool resolveImpact)
 		World::SolidWallCheckNearest(SolidHeadTestPos(), WallPushoutDist, hit))
 	{
 		int actor = World::solids[hit.solid].actor;
-		// rebote contra paredes durante la pluma
+		// bounce off walls while in feather mode
 		if (resolveImpact && state == State::Feather && tFeatherWallBumpCooldown <= 0 && !(Controls::Climb.Down() && TryClimb()))
 		{
 			Position += hit.pushout;
@@ -646,7 +646,7 @@ bool Player::Popout(bool resolveImpact)
 			tFeatherWallBumpCooldown = 0.50f;
 			Audio::Play("sfx_feather_state_bump_wall", Position);
 		}
-		// bloque rompible
+		// breakable block
 		else if (resolveImpact && actor >= 0 && Actors::blocks[actor].kind == Block::Break &&
 			Actors::blocks[actor].alive && velocity.XY().Length() > 90)
 		{
@@ -681,7 +681,7 @@ void Player::BreakBlock(int blockIndex, Vec3 direction)
 	}
 }
 
-// ---------------------------------------------------------------- plataformas (IRidePlatforms)
+// ---------------------------------------------------------------- platforms (IRidePlatforms)
 void Player::RidingPlatformSetVelocity(Vec3 value)
 {
 	if (value == Vec3())
@@ -699,7 +699,7 @@ bool Player::RidingPlatformCheck(int blockIndex)
 {
 	if (climbingWallActor >= 0 && World::solids[climbingWallActor].actor == blockIndex)
 		return true;
-	// WorldBounds.Inflate(10).Intersects(platform.WorldBounds): el jugador ocupa (-5,-5,5)..(5,5,15)
+	// WorldBounds.Inflate(10).Intersects(platform.WorldBounds): the player occupies (-5,-5,5)..(5,5,15)
 	const Block& b = Actors::blocks[blockIndex];
 	Vec3 pmin = Position + Vec3(-15, -15, -5), pmax = Position + Vec3(15, 15, 25);
 	Vec3 bmin = b.position + b.LocalMin(), bmax = b.position + b.LocalMax();
@@ -719,7 +719,7 @@ void Player::RidingPlatformMoved(Vec3 delta)
 	climbCornerTo += newDelta;
 }
 
-// ---------------------------------------------------------------- Spring / Feather (recogibles)
+// ---------------------------------------------------------------- Spring / Feather (pickups)
 void Player::Spring(Vec3 springPosition)
 {
 	SetState(State::Normal);
@@ -814,7 +814,7 @@ void Player::StFeatherExit()
 void Player::StFeatherUpdate()
 {
 	const float EndWarningTime = 0.8f;
-	// Time.BetweenInterval(.1): parpadeo al final
+	// Time.BetweenInterval(.1): blinking at the end
 	bool between = fmod(Game::Elapsed, 0.2) < 0.1;
 	if (tFeather > EndWarningTime || between)
 		SetHairColor(CFeather);
@@ -1071,7 +1071,7 @@ void Player::StNormalExit()
 
 void Player::StNormalUpdate()
 {
-	// hablar con personajes (NPC)
+	// talk to characters (NPC)
 	if (onGround)
 		for (Npc& npc : Cutscenes::npcs)
 			if (npc.model && npc.interactEnabled)
@@ -1090,7 +1090,7 @@ void Player::StNormalUpdate()
 				}
 			}
 
-	// movimiento
+	// movement
 	{
 		Vec2 velXY = velocity.XY();
 
@@ -1105,7 +1105,7 @@ void Player::StNormalUpdate()
 		{
 			float max = MaxSpeed;
 
-			// velocidad máxima según la pendiente
+			// max speed depending on the slope
 			if (groundNormal != Vec3::UnitZ())
 			{
 				float slopeDot = 1 - Calc::Clamp(Dot(groundNormal, Vec3::UnitZ()), 0, 1);
@@ -1121,7 +1121,7 @@ void Player::StNormalUpdate()
 
 			Vec2 input = RelativeMoveInput();
 
-			// alejarse suavemente de los bordes (original: "Please don't look at this code")
+			// gently steer away from ledges (original: "Please don't look at this code")
 			{
 				const float d = 4;
 				RayHit hit;
@@ -1197,7 +1197,7 @@ void Player::StNormalUpdate()
 		velocity = withXY(velocity, velXY);
 	}
 
-	// pasos (el banco no trae la muestra de pasos: solo el polvo)
+	// footsteps (the bank has no footstep sample: dust only)
 	if (onGround && velocity.XY().Length() > 10)
 	{
 		tFootstep -= dt * Model->Rate;
@@ -1212,7 +1212,7 @@ void Player::StNormalUpdate()
 	else
 		tFootstep = FootstepInterval;
 
-	// empezar a escalar
+	// start climbing
 	if (Controls::Climb.Down() && tClimbCooldown <= 0 && TryClimb())
 	{
 		SetState(State::Climbing);
@@ -1223,7 +1223,7 @@ void Player::StNormalUpdate()
 	if (TryDash())
 		return;
 
-	// salto y gravedad
+	// jump and gravity
 	if (tCoyote > 0 && Controls::Jump.ConsumePress())
 		Jump();
 	else if (WallJumpCheck())
@@ -1250,7 +1250,7 @@ void Player::StNormalUpdate()
 		}
 	}
 
-	// animaciones
+	// animations
 	if (onGround)
 	{
 		Vec2 velXY = velocity.XY();
@@ -1267,7 +1267,7 @@ void Player::StNormalUpdate()
 	}
 	else
 	{
-		// vuelve al primer cuadro de Run una y otra vez
+		// keeps going back to the first frame of Run, over and over
 		Model->Clear();
 		Model->Play("Run");
 	}
@@ -1313,7 +1313,7 @@ void Player::StDashingExit()
 	CreateDashTrail();
 }
 
-// Player.CreateDashtTrail: copia la pose, el pelo y la posición; se desvanece en 0.5 s
+// Player.CreateDashtTrail: copies the pose, hair and position; fades out over 0.5 s
 void Player::CreateDashTrail()
 {
 	Trail* trail = nullptr;
@@ -1490,7 +1490,7 @@ void Player::StClimbingUpdate()
 	bool forceCorner = false;
 	bool wallSlideSoundEnabled = false;
 
-	// el signo de la entrada solo cambia cuando dejamos de movernos
+	// the input sign only changes once we stop moving
 	if (fabsf(Controls::Move.x) < .5f)
 		climbInputSign = (Dot(targetFacing, cameraTargetForward.XY().Normalized()) < -.4f) ? -1 : 1;
 
@@ -1508,7 +1508,7 @@ void Player::StClimbingUpdate()
 		if (move.z < 0 && GroundCheck(gp, gn, gf))
 			move.z = 0;
 
-		// no trepar bordes hacia pinchos
+		// don't climb over ledges into spikes
 		if (move.z > 0 && World::OverlapsVolume(VolumeKind::Spike, Position + Vec3::UnitZ() * ClimbCheckDist + forward * (ClimbCheckDist + 1)))
 			move.z = 0;
 		if (World::OverlapsVolume(VolumeKind::Spike, SolidWaistTestPos() + side + forward * (ClimbCheckDist + 1)))
@@ -1543,7 +1543,7 @@ void Player::StClimbingUpdate()
 	}
 	else
 	{
-		// esquina: interpolación
+		// corner: interpolation
 		float ease = 1.0f - climbCornerEase;
 		velocity = Vec3();
 		Position = Lerp(climbCornerFrom, climbCornerTo, ease);
@@ -1563,7 +1563,7 @@ void Player::StClimbingUpdate()
 
 	RayHit hit;
 	WallHit wh;
-	// esquinas interiores
+	// inside corners
 	if (inputTranslated.x != 0 && World::SolidRayCast(SolidWaistTestPos(), wallRight * inputTranslated.x, ClimbCheckDist, hit))
 	{
 		Position = hit.point + (Position - SolidWaistTestPos()) + hit.normal * WallPushoutDist;
@@ -1571,7 +1571,7 @@ void Player::StClimbingUpdate()
 		climbingWallNormal = hit.normal;
 		climbingWallActor = hit.solid;
 	}
-	// paredes que se inclinan hacia afuera
+	// walls that lean outward
 	else if (World::SolidRayCast(SolidWaistTestPos(), -climbingWallNormal, ClimbCheckDist + 2, hit) && ClimbNormalCheck(hit.normal))
 	{
 		Position = hit.point + (Position - SolidWaistTestPos()) + hit.normal * WallPushoutDist;
@@ -1579,7 +1579,7 @@ void Player::StClimbingUpdate()
 		climbingWallNormal = hit.normal;
 		climbingWallActor = hit.solid;
 	}
-	// esquinas exteriores según la entrada
+	// outside corners depending on input
 	else if (inputTranslated.x != 0 &&
 		World::SolidRayCast(SolidWaistTestPos() + forward * (ClimbCheckDist + 1) + wallRight * inputTranslated.x,
 			wallRight * -inputTranslated.x, ClimbCheckDist * 2, hit) &&
@@ -1595,7 +1595,7 @@ void Player::StClimbingUpdate()
 		Model->Play("Climb.Idle");
 		forceCorner = true;
 	}
-	// saltito al llegar arriba
+	// small hop when reaching the top
 	else if (inputTranslated.y < 0 && !ClimbCheckAt(Vec3::UnitZ(), wh))
 	{
 		Audio::Play("sfx_climb_ledge", Position);
@@ -1607,14 +1607,14 @@ void Player::StClimbingUpdate()
 		AddPlatformVelocity(false);
 		return;
 	}
-	// se suelta
+	// let go
 	else if (!TryClimb())
 	{
 		SetState(State::Normal);
 		return;
 	}
 
-	// sonido de deslizarse por la pared (Sound en bucle que sigue a Madeline)
+	// wall slide sound (looping Sound that follows Madeline)
 	if (wallSlideSoundEnabled)
 	{
 		if (!sfxWallSlide || !Audio::IsPlaying(sfxWallSlide))
@@ -1682,7 +1682,7 @@ void Player::StStrawbGetUpdate()
 	cameraOverridePos = Position + Vec3(strawbGetForward * 50, 40);
 	cameraOverrideLookAt = Position + Vec3::UnitZ() * 6;
 
-	// StStrawbGetRoutine: 2.0 s -> se guarda la fresa; 1.2 s más -> Normal
+	// StStrawbGetRoutine: 2.0 s -> the strawberry is saved; 1.2 s more -> Normal
 	strawbTimer += dt;
 	if (strawbStage == 0 && strawbTimer >= 2.0f)
 	{
@@ -1699,7 +1699,7 @@ void Player::StStrawbGetUpdate()
 	{
 		if (Actors::submap)
 		{
-			// Save.CurrentRecord.CompletedSubMaps.Add(Map) y Pop al nivel principal
+			// Save.CurrentRecord.CompletedSubMaps.Add(Map) and Pop back to the main level
 			Save.record.completedSubMaps.insert(Actors::mapName);
 			Save.Write();
 			PendingRequest = Request::LeaveSubmap;
@@ -1751,18 +1751,17 @@ void Player::StDeadUpdate()
 		RequestRespawn = true;
 }
 
-void Player::DrawTrails(C3D_Tex* white)
+void Player::DrawTrails(Gfx::Texture* white)
 {
 	for (auto& t : trails)
 	{
 		if (t.percent >= 1) continue;
-		// "I HATE this alpha fade out" (comentario del original): se desvanece en la segunda mitad
+		// "I HATE this alpha fade out" (comment from the original): fades out during the second half
 		float alpha = Ease::CubeOut(Calc::ClampedMap(t.percent, 0.5f, 1.0f, 1, 0));
 		u32 c = t.color;
 		u32 r = (u32)(((c >> 16) & 0xFF) * alpha), g = (u32)(((c >> 8) & 0xFF) * alpha), b = (u32)((c & 0xFF) * alpha);
 		u32 abgr = ((u32)(alpha * 255) << 24) | (b << 16) | (g << 8) | r;
 		t.model->DrawTinted(t.world, abgr, white);
-		Gfx::BindScene();
 		t.hair.Color = t.color;
 		t.hair.Draw(alpha);
 	}

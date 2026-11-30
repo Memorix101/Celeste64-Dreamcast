@@ -21,7 +21,7 @@ namespace World
 		return v.attach >= 0 && v.attach < (int)actorDisplacement.size() ? actorDisplacement[v.attach] : Vec3();
 	}
 
-	// ---------------------------------------------------------------- cuadrícula 2D (SolidGrid)
+	// ---------------------------------------------------------------- 2D grid (SolidGrid)
 	static constexpr float Cell = 32.0f;
 	static float gridMinX, gridMinY;
 	static int gridW, gridH;
@@ -51,7 +51,7 @@ namespace World
 		stamp.assign(solids.size(), 0);
 	}
 
-	// sólidos cuya celda toca el rectángulo [min, max] (sin repetir), más todos los dinámicos
+	// solids whose cell touches the rectangle [min, max] (no duplicates), plus all dynamic ones
 	template <typename F>
 	static void query(float minX, float minY, float maxX, float maxY, F&& fn)
 	{
@@ -129,7 +129,7 @@ namespace World
 		for (size_t i = 0; i < solids.size(); i++)
 			if (solids[i].actor >= 0) actorSolid[solids[i].actor] = (int)i;
 		buildGrid();
-		logf_("colision: %lu solidos, %lu caras, %lu volumenes, cuadricula %dx%d\n", ns, nf, nvol, gridW, gridH);
+		logf_("collision: %lu solids, %lu faces, %lu volumes, grid %dx%d\n", ns, nf, nvol, gridW, gridH);
 		return true;
 	}
 
@@ -158,7 +158,7 @@ namespace World
 		return u >= 0 && v >= 0 && w >= 0 && (u + v + w) <= 1;
 	}
 
-	// intersección del segmento con el plano horizontal z = planeZ (Utils.PlaneLineIntersection con flatPlane)
+	// intersection of the segment with the horizontal plane z = planeZ (Utils.PlaneLineIntersection with flatPlane)
 	static bool flatLineIntersection(float planeZ, Vec3 a, Vec3 b, Vec3& out)
 	{
 		Vec3 edge = b - a;
@@ -182,7 +182,7 @@ namespace World
 		return index > 0;
 	}
 
-	// Foster Line.ClosestPoint (segmento 2D)
+	// Foster Line.ClosestPoint (2D segment)
 	static Vec2 closestPointOnSegment(Vec2 a, Vec2 b, Vec2 p)
 	{
 		Vec2 v = b - a;
@@ -193,7 +193,7 @@ namespace World
 		return a + v * t;
 	}
 
-	// ---------------------------------------------------------------- consultas
+	// ---------------------------------------------------------------- queries
 	bool SolidRayCast(Vec3 worldPoint, Vec3 direction, float distance, RayHit& hit, bool ignoreBackfaces, bool ignoreTransparent)
 	{
 		const Vec3 point = worldPoint;
@@ -213,7 +213,7 @@ namespace World
 			Vec3 smin = s.min + s.offset, smax = s.max + s.offset;
 			if (smax.x < bmin.x || smin.x > bmax.x || smax.y < bmin.y || smin.y > bmax.y || smax.z < bmin.z || smin.z > bmax.z)
 				return;
-			const Vec3 point = worldPoint - s.offset;   // espacio local del sólido
+			const Vec3 point = worldPoint - s.offset;   // solid's local space
 
 			for (u32 fi = s.fstart; fi < s.fstart + s.fcount; fi++)
 			{
@@ -271,7 +271,7 @@ namespace World
 			{
 				const CollisionFace& face = faces[fi];
 				statFacesTested++;
-				// ignora planos completamente horizontales
+				// skip completely horizontal planes
 				if (face.normal.z <= -1 || face.normal.z >= 1)
 					continue;
 				float dp = distanceToPlane(point, face);
@@ -313,7 +313,7 @@ namespace World
 		if (n <= 0) return false;
 		hit = hits[0];
 		for (int i = 1; i < n; i++)
-			if (hits[i].pushout.LengthSquared() > hit.pushout.LengthSquared())   // el que más empuja
+			if (hits[i].pushout.LengthSquared() > hit.pushout.LengthSquared())   // the one that pushes out the most
 				hit = hits[i];
 		return true;
 	}

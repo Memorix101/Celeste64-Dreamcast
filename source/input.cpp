@@ -1,67 +1,92 @@
 #include "input.h"
+#include <kos.h>
+#include <dc/maple.h>
+#include <dc/maple/controller.h>
 
 namespace Controls
 {
 	Vec2 Move, Camera;
 	VirtualAction Jump{ .1f }, Dash{ .1f }, Climb{ 0 }, Confirm{ 0 }, Cancel{ 0 };
 
-	static void sampleAction(VirtualAction& a, u32 held, u32 down, u32 mask)
+	enum : u32
+	{
+		BtnJump = CONT_A | CONT_Y,
+		BtnDash = CONT_X | CONT_B,
+		BtnConfirm = CONT_A,
+		BtnCancel = CONT_B,
+		// virtual: analog triggers and the stick for menus
+		BtnClimb = 1u << 30,
+		BtnStickUp = 1u << 26, BtnStickDown = 1u << 27, BtnStickLeft = 1u << 28, BtnStickRight = 1u << 29,
+	};
+
+	static u32 held, prev, pressed;
+	static int rawX, rawY, rawL, rawR;
+	static bool rawConnected;
+
+	static void sampleAction(VirtualAction& a, u32 mask)
 	{
 		a.down = (held & mask) != 0;
-		if (down & mask)
+		if (pressed & mask)
 			a.tPressed = a.buffer > 0 ? a.buffer : 1.0f / 60.0f;
 	}
 
-	static int newLayout = -1;   // -1 sin revisar, 0 Old 3DS, 1 New 3DS
-
-	bool NewLayout()
-	{
-		if (newLayout < 0)
-		{
-			bool isNew = false;
-			APT_CheckNew3DS(&isNew);
-			newLayout = isNew ? 1 : 0;
-		}
-		return newLayout == 1;
-	}
-
-	u32 ClimbMask() { return NewLayout() ? (KEY_ZL | KEY_ZR) : (KEY_L | KEY_R); }
+#ifdef AUTOPLAY
+	u32 AutoButtons;
+#endif
 
 	void Sample()
 	{
-		u32 held = hidKeysHeld(), down = hidKeysDown();
-		sampleAction(Jump, held, down, KEY_B | KEY_X);
-		sampleAction(Dash, held, down, KEY_Y | KEY_A);
-		sampleAction(Climb, held, down, ClimbMask());
-		sampleAction(Confirm, held, down, KEY_A);
-		sampleAction(Cancel, held, down, KEY_B);
+		prev = held;
+		held = 0;
+		Vec2 stick;
+		maple_device_t* dev = maple_enum_type(0, MAPLE_FUNC_CONTROLLER);
+		if (dev)
+		{
+			cont_state_t* st = (cont_state_t*)maple_dev_status(dev);
+			rawConnected = st != nullptr;
+			if (st)
+			{
+				rawX = st->joyx; rawY = st->joyy; rawL = st->ltrig; rawR = st->rtrig;
+				held = st->buttons;
+				if (st->ltrig > 64 || st->rtrig > 64) held |= BtnClimb;
+				stick = Vec2(st->joyx / 127.0f, st->joyy / 127.0f);   // positive joyy = down, like Foster
+				if (stick.y < -0.5f) held |= BtnStickUp;
+				if (stick.y > 0.5f) held |= BtnStickDown;
+				if (stick.x < -0.5f) held |= BtnStickLeft;
+				if (stick.x > 0.5f) held |= BtnStickRight;
+			}
+		}
+#ifdef AUTOPLAY
+		held |= AutoButtons;
+#endif
+		pressed = held & ~prev;
 
-		circlePosition cp;
-		hidCircleRead(&cp);
-		Vec2 v(cp.dx / 150.0f, -cp.dy / 150.0f);
-		float len = v.Length();
-		if (len > 1) v = v / len;
-		Move = len < 0.35f ? Vec2() : v;
+		sampleAction(Jump, BtnJump);
+		sampleAction(Dash, BtnDash);
+		sampleAction(Climb, BtnClimb);
+		sampleAction(Confirm, BtnConfirm);
+		sampleAction(Cancel, BtnCancel);
+
+		float len = stick.Length();
+		if (len > 1) stick = stick / len;
+		Move = len < 0.35f ? Vec2() : stick;
 
 		Camera = Vec2();
-		if (held & KEY_DLEFT) Camera.x -= 1;
-		if (held & KEY_DRIGHT) Camera.x += 1;
-		if (held & KEY_DUP) Camera.y -= 1;
-		if (held & KEY_DDOWN) Camera.y += 1;
-		if (NewLayout())
-		{
-			// C-Stick como el stick derecho del original (zona muerta 0.35) y L/R para girar
-			circlePosition cs;
-			hidCstickRead(&cs);
-			Vec2 c(cs.dx / 140.0f, -cs.dy / 140.0f);
-			float cl = c.Length();
-			if (cl > 1) c = c / cl;
-			if (cl >= 0.35f) Camera += c;
-			if (held & KEY_L) Camera.x -= 1;
-			if (held & KEY_R) Camera.x += 1;
-			Camera.x = Calc::Clamp(Camera.x, -1, 1);
-			Camera.y = Calc::Clamp(Camera.y, -1, 1);
-		}
+		if (held & CONT_DPAD_LEFT) Camera.x -= 1;
+		if (held & CONT_DPAD_RIGHT) Camera.x += 1;
+		if (held & CONT_DPAD_UP) Camera.y -= 1;
+		if (held & CONT_DPAD_DOWN) Camera.y += 1;
+	}
+
+	bool StartPressed() { return pressed & CONT_START; }
+	bool MenuUp() { return pressed & (CONT_DPAD_UP | BtnStickUp); }
+	bool MenuDown() { return pressed & (CONT_DPAD_DOWN | BtnStickDown); }
+	bool MenuLeft() { return pressed & (CONT_DPAD_LEFT | BtnStickLeft); }
+	bool MenuRight() { return pressed & (CONT_DPAD_RIGHT | BtnStickRight); }
+
+	void RawState(u32& buttons, int& joyx, int& joyy, int& ltrig, int& rtrig, bool& connected)
+	{
+		buttons = held; joyx = rawX; joyy = rawY; ltrig = rawL; rtrig = rawR; connected = rawConnected;
 	}
 
 	void Step(float delta)

@@ -11,15 +11,15 @@
 
 void logf_(const char* fmt, ...);
 
-// ---------------------------------------------------------------- Language.Dialog (inglés)
+// ---------------------------------------------------------------- Language.Dialog (English)
 namespace Dialog
 {
 	static std::map<std::string, std::vector<Line>> dialog;
 
 	bool Load()
 	{
-		if (!dialog.empty()) return true;   // una sola vez
-		FILE* f = fopen("romfs:/dialog.txt", "r");
+		if (!dialog.empty()) return true;   // only once
+		FILE* f = fopen(DATA_ROOT "dialog.txt", "r");
 		if (!f) return false;
 		char buf[512];
 		std::vector<Line>* current = nullptr;
@@ -42,7 +42,7 @@ namespace Dialog
 			current->push_back(line);
 		}
 		fclose(f);
-		logf_("dialogos: %d conversaciones\n", (int)dialog.size());
+		logf_("dialog: %d conversations\n", (int)dialog.size());
 		return true;
 	}
 
@@ -68,7 +68,7 @@ void Npc::CheckForDialog()
 	interactEnabled = Dialog::Lines(NextConversation()) != nullptr;
 }
 
-// ---------------------------------------------------------------- cinemática
+// ---------------------------------------------------------------- cutscene
 namespace Cutscenes
 {
 	std::vector<Npc> npcs;
@@ -77,7 +77,7 @@ namespace Cutscenes
 	struct Step
 	{
 		enum Kind { MoveToDistance, Face, Say, Wait, LookAtLerp, PositionLerp, Unlock, Wiggle, RestoreCamera, IncFlag } kind;
-		int actor = -1;         // -1 = Madeline, si no índice de npc
+		int actor = -1;         // -1 = Madeline, otherwise npc index
 		Vec3 target;
 		float duration = 0;
 		std::string key;
@@ -89,7 +89,7 @@ namespace Cutscenes
 		int characters = 0;
 		float ease = 0;
 		bool talking = false;
-		int phase = 0;          // 0 entra, 1 escribe, 2 espera, 3 sale
+		int phase = 0;          // 0 entering, 1 typing, 2 waiting, 3 leaving
 		float counter = 0;
 	};
 
@@ -98,8 +98,8 @@ namespace Cutscenes
 	static size_t stepIndex;
 	static int stepPhase;
 	static float stepTimer;
-	static float ease;           // franjas de cine
-	static int easePhase;        // 0 entrando, 1 pasos, 2 terminado
+	static float ease;           // letterbox bars
+	static int easePhase;        // 0 entering, 1 steps, 2 done
 	static float timer;
 	static Saying saying;
 	static std::vector<Dialog::Line> sayQueue;
@@ -131,7 +131,7 @@ namespace Cutscenes
 		int idx = (int)(&npc - &npcs[0]);
 		if (npc.type == Npc::Sign)
 		{
-			// Signpost.Talk: mirar al letrero y leer
+			// Signpost.Talk: face the sign and read it
 			steps.push_back({ Step::Face, -1, npc.position });
 			Step say{ Step::Say };
 			say.key = npc.dialog;
@@ -143,8 +143,8 @@ namespace Cutscenes
 			Step move{ Step::MoveToDistance, -1, npc.position };
 			move.duration = 16;
 			steps.push_back(move);
-			steps.push_back({ Step::Face, -1, Vec3() });       // Madeline mira al personaje
-			Step faceBack{ Step::Face, idx, Vec3() };           // y el personaje a Madeline
+			steps.push_back({ Step::Face, -1, Vec3() });       // Madeline faces the character
+			Step faceBack{ Step::Face, idx, Vec3() };           // and the character faces Madeline
 			steps.push_back(faceBack);
 			Step say{ Step::Say };
 			say.key = npc.NextConversation();
@@ -157,7 +157,7 @@ namespace Cutscenes
 
 	void StrawberryUnlock(Strawberry& s)
 	{
-		// Strawberry.UnlockRoutine (congela el juego)
+		// Strawberry.UnlockRoutine (freezes the game)
 		steps.clear();
 		unlocking = &s;
 		talkingNpc = nullptr;
@@ -175,13 +175,13 @@ namespace Cutscenes
 		steps.push_back({ Step::Wait, -1, Vec3(), 0.7f });
 		steps.push_back({ Step::RestoreCamera });
 		start(true);
-		easePhase = 1;   // el desbloqueo no muestra franjas
+		easePhase = 1;   // the unlock shows no letterbox bars
 		ease = 0;
 	}
 
 	static Vec3 actorPos(int a) { return a < 0 ? Actors::player->Position : npcs[a].position; }
 
-	// devuelve true cuando el paso terminó
+	// returns true when the step has finished
 	static bool runStep(Step& st, float dt)
 	{
 		Player* p = Actors::player;
@@ -198,7 +198,7 @@ namespace Cutscenes
 			}
 			if (stepPhase == 1)
 			{
-				// Face(actor, destino) antes de correr
+				// Face(actor, target) before running
 				Vec2 facing = (st.target.XY() - p->Position.XY()).Normalized();
 				Vec2 current = p->Facing;
 				if (fabsf(facing.Angle() - current.Angle()) > 0.05f)
@@ -379,7 +379,7 @@ namespace Cutscenes
 				stepPhase = 0;
 				stepTimer = 0;
 			}
-			// (el original intenta bajar las franjas con "while (ease < 1)", que nunca corre: desaparecen de golpe)
+			// (the original tries to lower the bars with "while (ease < 1)", which never runs: they vanish at once)
 			if (!freeze) Audio::Play("sfx_readsign_out");
 			active = false;
 			freeze = false;
@@ -387,7 +387,7 @@ namespace Cutscenes
 		}
 	}
 
-	// ---------------------------------------------------------------- personajes
+	// ---------------------------------------------------------------- characters
 	void InitNpcs()
 	{
 		Dialog::Load();
@@ -474,7 +474,7 @@ namespace Cutscenes
 
 	void CollectSprites(Vec3 camLeft, Vec3 camUp)
 	{
-		static C3D_Tex* interact = Gfx::GetTexture("spr_interact", false);
+		static Gfx::Texture* interact = Gfx::GetTexture("spr_interact", false);
 		for (auto& n : npcs)
 		{
 			if (!n.model) continue;
@@ -496,16 +496,15 @@ namespace Cutscenes
 			n.model->Draw(n.ActorMatrix() * n.transform * Mat4::RotateX(PI / 2));
 			if (n.hasHair)
 			{
-				Gfx::BindScene();
 				n.hair.Draw();
 			}
 		}
 	}
 
 	// ---------------------------------------------------------------- Cutscene.RenderUI
-	static C3D_Tex* faceTexture(const std::string& face, bool talking)
+	static Gfx::Texture* faceTexture(const std::string& face, bool talking)
 	{
-		// Faces/<personaje>/<Expresión>{Talk|Idle}{00|01}
+		// Faces/<character>/<Expression>{Talk|Idle}{00|01}
 		std::string src = "face_" + face;
 		for (auto& c : src) if (c == '/') c = '_';
 		auto exists = [](const std::string& key) { return Gfx::GetTexture(key.c_str(), false) != nullptr; };
@@ -527,7 +526,7 @@ namespace Cutscenes
 	void RenderUI()
 	{
 		if (!active || freeze) return;
-		const float k = 240.0f / 360.0f;                   // el original dibuja a 640x360
+		const float k = 240.0f / 360.0f;                   // the original draws at 640x360
 		const float BarSize = 40 * k, PortraitSize = 128 * k, TopOffset = 100 * k, EaseOffset = 32 * k, Padding = 8 * k;
 		const Color4 black(0, 0, 0, 1), white(1, 1, 1, 1);
 
@@ -539,7 +538,7 @@ namespace Cutscenes
 			float e = Ease::CubeOut(Calc::Clamp(saying.ease, 0, 1));
 			Vec2 size = Sprites::TextSize(saying.text.c_str());
 			Vec2 pos = Vec2(200, TopOffset) - size / 2 - Vec2(Padding, Padding) + Vec2(0, EaseOffset * (1 - e));
-			C3D_Tex* face = saying.face.empty() ? nullptr : faceTexture(saying.face, saying.talking);
+			Gfx::Texture* face = saying.face.empty() ? nullptr : faceTexture(saying.face, saying.talking);
 			if (face) pos.x += PortraitSize / 3;
 			float bw = size.x + Padding * 2, bh = size.y + Padding * 2;
 			Sprites::RectRounded2D(pos.x, pos.y + 1, bw, bh, 2, black);

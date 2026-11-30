@@ -3,8 +3,22 @@
 #include <stdio.h>
 #include <string.h>
 #include <strings.h>
+#include <stdlib.h>
+#include <algorithm>
 
 void logf_(const char* fmt, ...);
+
+// calls f(index) for every index word of a part's triangle strips [n, n indices]...
+template <typename F> static void forEachIndex(u16* words, u32 count, F f)
+{
+	u16* p = words;
+	u16* end = words + count;
+	while (p < end)
+	{
+		const u32 n = *p++;
+		for (u32 k = 0; k < n && p < end; k++) f(*p++);
+	}
+}
 
 static Mat4 rows34(const float* f)
 {
@@ -18,15 +32,15 @@ static Mat4 rows34(const float* f)
 bool ModelData::Load(const char* name)
 {
 	char path[96];
-	snprintf(path, sizeof(path), "romfs:/models/%s.mdl", name);
+	snprintf(path, sizeof(path), DATA_ROOT "models/%s.mdl", name);
 	FILE* f = fopen(path, "rb");
-	if (!f) { logf_("no existe %s\n", path); return false; }
+	if (!f) { logf_("missing %s\n", path); return false; }
 
 	struct { char magic[4]; u32 version, nVerts, nIdx, nParts, nJoints, nAnims, nMats; } h;
 	fread(&h, sizeof(h), 1, f);
-	if (memcmp(h.magic, "C64M", 4) != 0 || h.version != 1 || h.nJoints > MaxJoints)
+	if (memcmp(h.magic, "C64M", 4) != 0 || h.version != 2 || h.nJoints > MaxJoints)
 	{
-		logf_("%s: formato inválido\n", path);
+		logf_("%s: invalid format\n", path);
 		fclose(f);
 		return false;
 	}
@@ -73,15 +87,180 @@ bool ModelData::Load(const char* name)
 	animData.resize(totalFloats);
 	fread(animData.data(), 4, totalFloats, f);
 
-	const u32 vsize = 32;
-	verts = linearAlloc(vsize * numVerts);
-	fread(verts, vsize, numVerts, f);
-	indices = (u16*)linearAlloc(sizeof(u16) * numIdx);
+	static_assert(sizeof(Gfx::SkinVertex) == 32, ".mdl vertex");
+	verts = (Gfx::SkinVertex*)malloc(sizeof(Gfx::SkinVertex) * numVerts);
+	fread(verts, sizeof(Gfx::SkinVertex), numVerts, f);
+	indices = (u16*)malloc(sizeof(u16) * numIdx);
 	fread(indices, sizeof(u16), numIdx, f);
 	fclose(f);
+	// the 3DS stores v flipped (origin at the bottom); the PVR has its origin at the top
+	// joints come as index * 3 (the 3DS shader's uniform row); the renderer wants the plain index
+	for (u32 i = 0; i < numVerts; i++)
+	{
+		verts[i].uv[1] = 1.0f - verts[i].uv[1];
+		for (int k = 0; k < 4; k++)
+			verts[i].joint[k] /= 3;
+	}
 
-	logf_("modelo %s: %lu vertices, %lu huesos, %lu animaciones\n", name, numVerts, (u32)joints.size(), (u32)anims.size());
+	// each part is transformed on its own: its vertex range, with indices relative to it
+	drawParts.resize(parts.size());
+	for (size_t p = 0; p < parts.size(); p++)
+	{
+		const Part& part = parts[p];
+		u32 lo = 0xFFFF, hi = 0;
+		forEachIndex(indices + part.istart, part.icount, [&](u16& i)
+		{
+			if (i < lo) lo = i;
+			if (i > hi) hi = i;
+		});
+		if (!part.icount) lo = hi = 0;
+		forEachIndex(indices + part.istart, part.icount, [lo](u16& i) { i -= (u16)lo; });
+		drawParts[p] = { verts + lo, part.icount ? hi - lo + 1 : 0, indices + part.istart, part.icount };
+	}
+	groupByJoint();
+
+	u32 single = 0, runs = 0, blended = 0, groups = 0;
+	for (auto& dp : drawParts)
+	{
+		runs += dp.numRuns;
+		groups += dp.numGroups;
+		for (u32 r = 0; r < dp.numRuns; r++) single += dp.runs[2 * r + 1];
+		for (u32 g = 0; g < dp.numGroups; g++) blended += dp.groups[6 * g + 5];
+	}
+	logf_("model %s: %lu vertices, %lu joints, %lu animations; %lu one-bone in %lu runs, %lu blended in %lu groups\n",
+		name, numVerts, (u32)joints.size(), (u32)anims.size(), single, runs, blended, groups);
 	return true;
+}
+
+// Sorts each part's vertices for the renderer (gfx.cpp, transformSkin):
+//  - one-bone vertices first, grouped by joint: runs of [joint, count]. The renderer loads
+//    camera * joint once per run and needs a single ftrv per vertex
+//  - then the blended ones, grouped by their set of bones: [nb, j0, j1, j2, j3, count] per group, with
+//    each vertex's joint/weight slots sorted to match. The renderer does one pass per bone of the
+//    group (one ftrv per vertex and pass) and accumulates the weighted results
+//  - last, anything else (a bone index out of range): the generic per-vertex path
+// Parts whose vertex ranges overlap are left alone (sorting one would break the other).
+void ModelData::groupByJoint()
+{
+	const size_t np = drawParts.size();
+	for (size_t a = 0; a < np; a++)
+		for (size_t b = a + 1; b < np; b++)
+		{
+			const auto& A = drawParts[a];
+			const auto& B = drawParts[b];
+			if (A.vcount && B.vcount && A.verts < B.verts + B.vcount && B.verts < A.verts + A.vcount)
+				return;
+		}
+	const int nj = (int)joints.size();
+	for (auto& dp : drawParts)
+	{
+		const u32 n = dp.vcount;
+		if (!n) continue;
+		Gfx::SkinVertex* V = const_cast<Gfx::SkinVertex*>(dp.verts);
+
+		// normalize the blended vertices' slots (bones in ascending order, unused slots last) and
+		// collect the distinct bone sets as packed keys: nb << 20 | j0 << 15 | j1 << 10 | j2 << 5 | j3
+		std::vector<u32> sets;
+		auto setKey = [nj](Gfx::SkinVertex& v) -> s32
+		{
+			if (v.weight[0] == 255) return v.joint[0] < nj ? -1 : -2;   // one bone (-2: invalid)
+			u8 jj[4], ww[4];
+			int nb = 0;
+			for (int k = 0; k < 4; k++)
+				if (v.weight[k])
+				{
+					if (v.joint[k] >= nj) return -2;
+					int at = nb++;
+					while (at > 0 && jj[at - 1] > v.joint[k]) { jj[at] = jj[at - 1]; ww[at] = ww[at - 1]; at--; }
+					jj[at] = v.joint[k];
+					ww[at] = v.weight[k];
+				}
+			if (!nb) return -2;
+			for (int k = 0; k < 4; k++)
+			{
+				v.joint[k] = k < nb ? jj[k] : 0;
+				v.weight[k] = k < nb ? ww[k] : 0;
+			}
+			u32 key = (u32)nb << 20;
+			for (int k = 0; k < nb; k++) key |= (u32)jj[k] << (15 - 5 * k);
+			return (s32)key;
+		};
+		std::vector<s32> keyOf(n);
+		for (u32 i = 0; i < n; i++)
+		{
+			keyOf[i] = setKey(V[i]);
+			if (keyOf[i] >= 0 && std::find(sets.begin(), sets.end(), (u32)keyOf[i]) == sets.end())
+				sets.push_back((u32)keyOf[i]);
+		}
+		std::sort(sets.begin(), sets.end());
+		// buckets: joints (one bone), bone sets (blended), the rest
+		const u32 numSets = (u32)sets.size(), numBuckets = nj + numSets + 1;
+		auto bucket = [&](u32 i) -> u32
+		{
+			const s32 k = keyOf[i];
+			if (k == -1) return V[i].joint[0];
+			if (k == -2) return numBuckets - 1;
+			return nj + (u32)(std::lower_bound(sets.begin(), sets.end(), (u32)k) - sets.begin());
+		};
+		std::vector<u32> count(numBuckets, 0), start(numBuckets);
+		std::vector<u32> bucketOf(n);
+		for (u32 i = 0; i < n; i++) count[bucketOf[i] = bucket(i)]++;
+		u32 numRuns = 0, numGroups = 0, at = 0;
+		for (u32 k = 0; k < numBuckets; k++)
+		{
+			start[k] = at;
+			at += count[k];
+			if (count[k] && k < (u32)nj) numRuns++;
+			if (count[k] && k >= (u32)nj && k < numBuckets - 1) numGroups++;
+		}
+		u16* newIndex = (u16*)malloc(sizeof(u16) * n);
+		u8* done = (u8*)calloc(n, 1);
+		u16* runs = numRuns ? (u16*)malloc(sizeof(u16) * 2 * numRuns) : nullptr;
+		u16* groups = numGroups ? (u16*)malloc(sizeof(u16) * 6 * numGroups) : nullptr;
+		if (!newIndex || !done || (numRuns && !runs) || (numGroups && !groups))
+		{
+			free(newIndex); free(done); free(runs); free(groups);
+			continue;
+		}
+		for (u32 i = 0; i < n; i++) newIndex[i] = (u16)start[bucketOf[i]]++;
+		// apply the permutation in place, cycle by cycle
+		for (u32 i = 0; i < n; i++)
+		{
+			if (done[i]) continue;
+			Gfx::SkinVertex cur = V[i];
+			u32 j = i;
+			for (;;)
+			{
+				u32 t = newIndex[j];
+				Gfx::SkinVertex next = V[t];
+				V[t] = cur;
+				done[t] = 1;
+				if (t == i) break;
+				cur = next;
+				j = t;
+			}
+		}
+		forEachIndex(const_cast<u16*>(dp.indices), dp.icount, [newIndex](u16& i) { i = newIndex[i]; });
+		u32 r = 0, g = 0;
+		for (u32 k = 0; k < (u32)nj; k++)
+			if (count[k]) { runs[2 * r] = (u16)k; runs[2 * r + 1] = (u16)count[k]; r++; }
+		for (u32 s = 0; s < numSets; s++)
+		{
+			const u32 c = count[nj + s];
+			if (!c) continue;
+			const u32 key = sets[s];
+			u16* G = groups + 6 * g++;
+			G[0] = (u16)(key >> 20);
+			for (int k = 0; k < 4; k++) G[1 + k] = (u16)((key >> (15 - 5 * k)) & 31);
+			G[5] = (u16)c;
+		}
+		dp.runs = runs;
+		dp.numRuns = numRuns;
+		dp.groups = groups;
+		dp.numGroups = numGroups;
+		free(newIndex);
+		free(done);
+	}
 }
 
 int ModelData::JointIndex(const char* name) const
@@ -100,6 +279,7 @@ SkinnedModel::SkinnedModel(const ModelData* data) : Data(data)
 	MaterialEffects.assign(data->materials.size(), 1.0f);
 	for (int i = 0; i < MaxJoints; i++)
 		global[i] = skin[i] = Mat4::Identity();
+	PackSkin();
 }
 
 int SkinnedModel::IndexOf(const char* name) const
@@ -200,7 +380,7 @@ void SkinnedModel::Update(float delta)
 			it.blend = Calc::Approach(it.blend, i == playing.size() - 1 ? 1.0f : 0.0f, delta / blendDuration);
 	}
 
-	// pose mezclada (local) de cada hueso
+	// blended (local) pose of each bone
 	const int nj = (int)Data->joints.size();
 	float pose[MaxJoints][10];
 	SamplePose(pose);
@@ -214,9 +394,19 @@ void SkinnedModel::Update(float delta)
 		global[j] = (parent >= 0 ? global[parent] : Data->root) * local;
 		skin[j] = global[j] * Data->invBind[j];
 	}
+	PackSkin();
 }
 
-// mezcla de las animaciones activas: posición/escala lineales, rotación nlerp
+void SkinnedModel::PackSkin()
+{
+	const int nj = (int)Data->joints.size();
+	for (int j = 0; j < nj; j++)
+		for (int r = 0; r < 3; r++)
+			for (int c = 0; c < 4; c++)
+				skinRows[j * 12 + r * 4 + c] = skin[j].m[r][c];
+}
+
+// blending of the active animations: linear position/scale, nlerp rotation
 void SkinnedModel::SamplePose(float out[][10]) const
 {
 	const int nj = (int)Data->joints.size();
@@ -245,7 +435,7 @@ void SkinnedModel::SamplePose(float out[][10]) const
 			const float* p0 = d0 + j * 10;
 			const float* p1 = d1 + j * 10;
 			float* o = out[j];
-			// rotación: alinear el signo con lo acumulado
+			// rotation: align the sign with the accumulated value
 			float dq = p0[3] * p1[3] + p0[4] * p1[4] + p0[5] * p1[5] + p0[6] * p1[6];
 			float s1 = dq < 0 ? -1.0f : 1.0f;
 			float q[4];
@@ -282,58 +472,25 @@ void SkinnedModel::CopyPose(const SkinnedModel& other)
 		global[i] = other.global[i];
 		skin[i] = other.skin[i];
 	}
+	memcpy(skinRows, other.skinRows, sizeof(skinRows));
 }
 
-void SkinnedModel::DrawTinted(const Mat4& world, u32 abgr, C3D_Tex* white) const
+void SkinnedModel::DrawTinted(const Mat4& world, u32 abgr, Gfx::Texture* white) const
 {
-	Gfx::BindSkinned();
-	Gfx::UploadRows(Gfx::skinned.model, world, 3);
 	const int nj = (int)Data->joints.size();
-	C3D_FVec* bones = C3D_FVUnifWritePtr(GPU_VERTEX_SHADER, Gfx::skinned.bones, nj * 3);
-	for (int j = 0; j < nj; j++)
-		for (int r = 0; r < 3; r++)
-		{
-			C3D_FVec& v = bones[j * 3 + r];
-			v.x = skin[j].m[r][0]; v.y = skin[j].m[r][1]; v.z = skin[j].m[r][2]; v.w = skin[j].m[r][3];
-		}
-	C3D_BufInfo* buf = C3D_GetBufInfo();
-	BufInfo_Init(buf);
-	BufInfo_Add(buf, Data->verts, 32, 5, 0x43210);
-	Gfx::SetSkinnedParams(0);
-	Gfx::SetLitTexEnv(abgr);
-	C3D_TexBind(0, white);
-	for (const auto& part : Data->parts)
-		C3D_DrawElements(GPU_TRIANGLES, part.icount, C3D_UNSIGNED_SHORT, Data->indices + part.istart);
+	for (const auto& part : Data->drawParts)
+		Gfx::DrawSkinned(white, part, skinRows, nj, world, abgr, 0);
 }
 
 void SkinnedModel::Draw(const Mat4& world) const
 {
-	Gfx::BindSkinned();
-	Gfx::UploadRows(Gfx::skinned.model, world, 3);
-
 	const int nj = (int)Data->joints.size();
-	C3D_FVec* bones = C3D_FVUnifWritePtr(GPU_VERTEX_SHADER, Gfx::skinned.bones, nj * 3);
-	for (int j = 0; j < nj; j++)
-		for (int r = 0; r < 3; r++)
-		{
-			C3D_FVec& v = bones[j * 3 + r];
-			v.x = skin[j].m[r][0];
-			v.y = skin[j].m[r][1];
-			v.z = skin[j].m[r][2];
-			v.w = skin[j].m[r][3];
-		}
-
-	C3D_BufInfo* buf = C3D_GetBufInfo();
-	BufInfo_Init(buf);
-	BufInfo_Add(buf, Data->verts, 32, 5, 0x43210);
-
-	for (const auto& part : Data->parts)
+	for (size_t p = 0; p < Data->parts.size(); p++)
 	{
+		const auto& part = Data->parts[p];
 		const auto& mat = Data->materials[part.material];
 		if (!mat.texture) continue;
-		Gfx::SetSkinnedParams(MaterialEffects[part.material]);
-		Gfx::SetLitTexEnv(Gfx::ColorABGR(MaterialColors[part.material]));
-		C3D_TexBind(0, mat.texture);
-		C3D_DrawElements(GPU_TRIANGLES, part.icount, C3D_UNSIGNED_SHORT, Data->indices + part.istart);
+		Gfx::DrawSkinned(mat.texture, Data->drawParts[p], skinRows, nj, world,
+			Gfx::ColorABGR(MaterialColors[part.material]), MaterialEffects[part.material]);
 	}
 }
